@@ -1,3 +1,4 @@
+if select(2,UnitClass('player'))~='HUNTER' then return end
 local F=CreateFrame('Frame','ForeverNextShotFrame',UIParent)
 local spells={mark={'Hunter\'s Mark',14325,120},sting={'Serpent Sting',25295,15},arcane={'Arcane Shot',14287,6},aimed={'Aimed Shot',20904,6},sniper={'Sniper Shot',1310786,15}}
 spells.hawk={'Hawk',0,6}
@@ -602,109 +603,30 @@ local function reminderTile(side)
 end
 local hawkTile=reminderTile('LEFT')
 local aimedTile=reminderTile('RIGHT')
--- The native summon buttons are pooled and laid out by TotemFrame:Update().
--- Anchor the row as a unit, without reading combat-restricted summon data.
-local nativeRow,originalPoints,hookedRow
-local hiddenAlpha
-local function syncRowVisibility(row,visible)
- if visible then
-  if hiddenAlpha~=nil then
-   row:SetAlpha(hiddenAlpha)
-   hiddenAlpha=nil
-  end
- else
-  local alpha=row:GetAlpha()
-  if public(alpha) and alpha>0 then
-   hiddenAlpha=alpha
-   row:SetAlpha(0)
-  end
- end
-end
-local hawkStatus='waiting for Blizzard summon frame'
-local nextHawkCheck=0
-local function rowAnchor(row)
- if row:GetNumPoints()==0 then return false end
- local point,relative,edge,x,y=row:GetPoint(1)
- if not public(relative) or not public(point) or not public(edge)
-    or not public(x) or not public(y) then return nil end
- return relative==F,point,edge,x,y
-end
-local function capturePoints(row)
- local points={}
- for i=1,row:GetNumPoints() do
-  local point,relative,edge,x,y=row:GetPoint(i)
-  if not public(point) or not public(relative) or not public(edge)
-     or not public(x) or not public(y) then return end
-  points[i]={point,relative,edge,x,y}
- end
- if #points>0 then return points end
-end
-local function restoreRow(row)
- row:ClearAllPoints()
- for _,p in ipairs(originalPoints) do row:SetPoint(p[1],p[2],p[3],p[4],p[5]) end
-end
-local function layoutNativeRow(row,want)
- if row.IsForbidden and row:IsForbidden() then return 'frame unavailable' end
- local attached,point,edge,x,y=rowAnchor(row)
- if attached==nil then return 'anchor unavailable' end
- if not want or not attached then syncRowVisibility(row,true) end
- if not want and not attached then
-  nativeRow,originalPoints=nil,nil
-  return 'Blizzard position'
- end
- -- Center the visible portraits below the left tile, excluding native padding.
- local scale=F:GetEffectiveScale()/row:GetEffectiveScale()
- local size=F:GetHeight()
- local padding=type(row.leftPadding)=='number' and row.leftPadding or 0
- local offsetX=(size*scale-padding)/2
- local gap=math.ceil(5+6*math.max(1,size/48))
- local offsetY=-math.max(gap,db.labels and 19 or 0)*scale
- if want and attached and point=='TOP' and edge=='BOTTOMLEFT' and math.abs(x-offsetX)<.1 and math.abs(y-offsetY)<.1 then
-  syncRowVisibility(row,F:IsShown())
-  return row:IsShown() and 'attached, row shown' or 'attached, waiting for summons'
- end
- if InCombatLockdown() and row:IsProtected() then return 'protected, retrying after combat' end
- if not want then
-  if not originalPoints then return 'original position unavailable' end
-  restoreRow(row)
-  nativeRow,originalPoints=nil,nil
-  return 'restored'
- end
- if not attached then
-  local points=capturePoints(row)
-  if not points then return 'waiting for Blizzard layout' end
-  nativeRow,originalPoints=row,points
- end
- row:ClearAllPoints()
- local ok=pcall(row.SetPoint,row,'TOP',F,'BOTTOMLEFT',offsetX,offsetY)
- if not ok or not rowAnchor(row) then
-  if originalPoints then restoreRow(row) end
-  return 'anchor rejected, kept Blizzard position'
- end
- syncRowVisibility(row,F:IsShown())
- return row:IsShown() and 'attached, row shown' or 'attached, waiting for summons'
-end
-local function markHawkLayoutDirty()
- nextHawkCheck=0
-end
+-- Never reparent, move or fade Blizzard buttons. Restore only a row we hid.
+local hiddenRow,hookedRow,hawkStatus
 local function syncHawks()
  local want=db.spec=='bm' and enabled('hawk') and enabled('hawkCount')
- if not want and not nativeRow then
-  hawkStatus='disabled'
-  nextHawkCheck=0
-  return
+            and db.profiles.bm.hideBlizzardRow==true
+ if not want and not hiddenRow then hawkStatus='unchanged'; return end
+ if InCombatLockdown() then hawkStatus='deferred until combat ends'; return end
+ local row=TotemFrame or (PlayerFrame and PlayerFrame.TotemFrame)
+ if hiddenRow and (not want or hiddenRow~=row) then
+  local old=hiddenRow
+  hiddenRow=nil
+  old:Show()
  end
- if want and now()<nextHawkCheck and (not nativeRow or F:IsShown()==(hiddenAlpha==nil)) then return end
- nextHawkCheck=want and now()+.25 or 0
- local host=TotemFrame or (PlayerFrame and PlayerFrame.TotemFrame)
- local row=nativeRow or host
- if not row then hawkStatus='TotemFrame not loaded'; return end
- if row~=hookedRow and hooksecurefunc and type(row.Update)=='function' then
-  if pcall(hooksecurefunc,row,'Update',markHawkLayoutDirty) then hookedRow=row end
+ if not want then hawkStatus='unchanged'; return end
+ if not row then hawkStatus='unavailable'; return end
+ if hookedRow~=row then
+  row:HookScript('OnShow',syncHawks)
+  hookedRow=row
  end
- -- Keep Blizzard's summon updates running while the HUD is hidden.
- local ok,status=pcall(layoutNativeRow,row,want and row==host)
- hawkStatus=ok and status or 'could not access the native layout'
+ if row:IsShown() then
+  row:Hide()
+  hiddenRow=row
+ end
+ hawkStatus='hidden'
 end
 local appliedRound
 local function applyShape(round)
@@ -771,7 +693,9 @@ local olderHawk,newerHawk,castAt=0,0,-1
 local hawkNext=false
 local liveHawks,hawkSource,nextScan=0,'estimated',0
 local firstExpiry
+local hawkTimes={}
 local function clearHawks()
+ wipe(hawkTimes)
  firstExpiry=nil
  hawkNext=false
  olderHawk,newerHawk,castAt=0,0,-1
@@ -781,6 +705,7 @@ local function activeHawks()
  local t=now()
  if t<nextScan then return liveHawks end
  nextScan=t+.2
+ wipe(hawkTimes)
  local estimated=(olderHawk>t and 1 or 0)+(newerHawk>t and 1 or 0)
  local found,complete=0,true
  local earliest,timed=nil,0
@@ -798,6 +723,7 @@ local function activeHawks()
       local expiry=start+duration
       if expiry>t then
        found,timed=found+1,timed+1
+       if found<=2 then hawkTimes[found],hawkTimes[found+2]=expiry,duration end
        earliest=math.min(earliest or expiry,expiry)
       end
      else found=found+1 end
@@ -990,9 +916,16 @@ local function portraitRow(parent)
  end
  return row
 end
-local sampleRow=portraitRow(hawkTile)
-sampleRow.slots[1].text:SetText('4 s')
-sampleRow.slots[2].text:SetText('10 s')
+local hawkRow=portraitRow(hawkTile)
+for _,slot in ipairs(hawkRow.slots) do
+ local swipe=CreateFrame('Cooldown',nil,slot,'CooldownFrameTemplate')
+ swipe:SetAllPoints(slot.icon)
+ swipe:EnableMouse(false)
+ swipe:SetHideCountdownNumbers(true)
+ swipe:SetDrawEdge(false)
+ swipe:SetSwipeColor(0,0,0,.55)
+ slot.swipe=swipe
+end
 local debuffs=portraitRow(aimedTile)
 local function paintDebuff(slot,k,active,expires,estimated)
  if not active then slot:Hide(); return end
@@ -1015,14 +948,12 @@ local function positionDebuffs()
   debuffs:Hide()
   return false
  end
- local row=TotemFrame or (PlayerFrame and PlayerFrame.TotemFrame)
- local nativeScale=(row and safe(row.GetEffectiveScale,row) or F:GetEffectiveScale())/F:GetEffectiveScale()
  local size=F:GetHeight()
- local scale=math.min(nativeScale,math.max(.65,size/60))
+ local scale=math.min(1,math.max(.65,size/60))
  local gap=math.max(db.labels and 19 or 0,math.ceil(5+6*math.max(1,size/48)))
  local offset=0
  if enabled('hawkCount') and hawkTile:IsShown() then
-  offset=math.max(0,31*(nativeScale+scale)+2-size-4)
+  offset=math.max(0,62*scale+2-size-4)
  end
  if debuffs.size~=size or debuffs.scaleFactor~=scale or debuffs.gap~=gap or debuffs.offset~=offset then
   debuffs:SetScale(scale)
@@ -1045,28 +976,50 @@ local function targetReminders()
  if showTimers then paintDebuff(debuffs.slots[2],'sting',sting and stung,expires,estimated) end
  return mark and not marked,sting and not stung
 end
-local function previewHawks()
- local row=TotemFrame or (PlayerFrame and PlayerFrame.TotemFrame)
- if db.spec~='bm' or not enabled('hawkCount') or not hawkTile:IsShown()
-    or (row and safe(row.IsShown,row)) then
-  sampleRow:Hide()
+local function paintHawks(preview)
+ if db.spec~='bm' or not enabled('hawkCount') or not hawkTile:IsVisible() then
+  hawkRow:Hide()
   return
  end
- local scale=(row and safe(row.GetEffectiveScale,row) or F:GetEffectiveScale())/F:GetEffectiveScale()
- local gap=math.ceil(5+6*math.max(1,F:GetHeight()/48))
- sampleRow:SetScale(scale)
- sampleRow:ClearAllPoints()
- sampleRow:SetPoint('TOP',F,'BOTTOMLEFT',F:GetHeight()/(2*scale),-math.max(gap,db.labels and 19 or 0)/scale)
- local icon=safe(C_Spell.GetSpellTexture,spells.hawk.id) or 'Interface/Icons/Ability_Hunter_AnimalHandler'
- for _,slot in ipairs(sampleRow.slots) do slot.icon:SetTexture(icon) end
- sampleRow:Show()
+ local n=preview and 2 or activeHawks()
+ if n==0 then hawkRow:Hide(); return end
+ local size=F:GetHeight()
+ local scale=math.min(1,math.max(.65,size/60))
+ local gap=math.max(db.labels and 19 or 0,math.ceil(5+6*math.max(1,size/48)))
+ if hawkRow.scale~=scale or hawkRow.gap~=gap then
+  hawkRow:SetScale(scale)
+  hawkRow:ClearAllPoints()
+  hawkRow:SetPoint('TOP',hawkTile,'BOTTOM',0,-gap/scale)
+  hawkRow.scale,hawkRow.gap=scale,gap
+ end
+ local t=now()
+ for i,slot in ipairs(hawkRow.slots) do
+  local expires,length=hawkTimes[i],hawkTimes[i+2]
+  local estimate=false
+  if preview then expires=t+(i==1 and 4 or 10)
+  elseif not expires and hawkSource=='estimated' then
+   expires,length,estimate=(i==n and newerHawk or olderHawk),18,true
+   if hawkTimes[1] and math.abs(expires-hawkTimes[1])<.5 then expires=olderHawk end
+  end
+  paintDebuff(slot,'hawk',i<=n,expires,estimate)
+  if i<=n and not preview and expires and expires>t and length and length>0 then
+   if slot.expiry~=expires or slot.length~=length then
+    slot.swipe:SetCooldown(expires-length,length)
+    slot.expiry,slot.length=expires,length
+   end
+   slot.swipe:Show()
+  else
+   slot.swipe:Hide()
+   slot.expiry=nil
+  end
+ end
+ hawkRow:Show()
 end
 local function previewIcon()
  mainSwipe(nil)
  local pair=db.spec=='bm' and showBM(true)
  if editing then
   previewBadges()
-  previewHawks()
   if positionDebuffs() then
    paintDebuff(debuffs.slots[1],'mark',enabled('mark'),now()+83,false)
    paintDebuff(debuffs.slots[2],'sting',enabled('sting'),now()+9,false)
@@ -1133,14 +1086,13 @@ local function updateDisplay()
 end
 local function update()
  updateDisplay()
- if db then syncHawks() end
+ if db then syncHawks(); paintHawks(editing) end
 end
 F:SetScript('OnEvent',function(self,event,unit,cast,id)
  if (event=='UNIT_AURA' and (not public(unit) or unit=='player')) or event=='PLAYER_REGEN_ENABLED' or event=='PLAYER_REGEN_DISABLED' or event=='PLAYER_ENTERING_WORLD' then
   buffsScanned=false
  end
  if event=='PLAYER_LOGIN' then
-  local _,class=UnitClass('player'); if class~='HUNTER' then self:Hide(); return end
   ForeverNextShotDB=ForeverNextShotDB or {}; db=ForeverNextShotDB; db.display=nil; db.lookahead=nil; db.spec=db.spec or 'mm'; db.profiles=db.profiles or {mm={mark=db.mark~=false},bm={}}; db.profiles.mm=db.profiles.mm or {}; db.profiles.bm=db.profiles.bm or {};  if db.locked==nil then db.locked=false end; if db.mark==nil then db.mark=true end; if db.labels==nil then db.labels=false end; if db.combat==nil then db.combat=false end; self:SetSize(db.size or 64,db.size or 64); if db.point then self:ClearAllPoints(); self:SetPoint(db.point[1],UIParent,db.point[2],db.point[3],db.point[4]) end; setLocked(db.locked); resolve()
   initOrder('mm'); initOrder('bm')
   syncMini()
@@ -1154,7 +1106,7 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
    pendingResolve=false
    resolve()
   end
-  nextHawkCheck=0; nextScan=0
+  nextScan=0
  elseif event=='PLAYER_TARGET_CHANGED' then
   targets[epoch]=nil
   currentGUID=nil
@@ -1267,7 +1219,13 @@ local timerOption=displayOption('Show Mark and Sting timers',-212,function(self)
  db.profiles.bm.debuffTimers=not not self:GetChecked()
  update()
 end)
-local countOption=displayOption('Move Blizzard summon row here',-152,function(self)
+local hideRowOption=displayOption('Hide Blizzard row',-152,function(self)
+ db.profiles.bm.hideBlizzardRow=not not self:GetChecked()
+ update()
+end)
+hideRowOption:ClearAllPoints()
+hideRowOption:SetPoint('TOPLEFT',163,-152)
+local countOption=displayOption('Hawk timers',-152,function(self)
  db.profiles.bm.hawkCount=not not self:GetChecked()
  update()
 end)
@@ -1368,7 +1326,7 @@ panel:SetScript('OnShow',function()
  update()
 end)
 panel:SetScript('OnHide',function()
- sampleRow:Hide()
+ hawkRow:Hide()
  for _,frame in ipairs({badge,buffBadge,sniperBadge,trapBadge}) do frame:SetAlpha(1); frame:Hide() end
  editing=false
  stopDragging()
@@ -1394,10 +1352,11 @@ refresh=function()
  if bmActive then
   resetPriority:Hide(); checks.sniper:Hide(); checks.auto:Hide()
   countOption:SetChecked(enabled('hawkCount')); countOption:Show()
+  hideRowOption:SetChecked(db.profiles.bm.hideBlizzardRow==true); hideRowOption:Show()
   arcaneSwap:SetChecked(enabled('arcane')); arcaneSwap:Show()
   timerOption:SetChecked(enabled('debuffTimers')); timerOption:Show()
  else
-  resetPriority:Show(); checks.sniper:Show(); checks.auto:Show(); countOption:Hide(); arcaneSwap:Hide(); timerOption:Hide()
+  resetPriority:Show(); checks.sniper:Show(); checks.auto:Show(); countOption:Hide(); arcaneSwap:Hide(); timerOption:Hide(); hideRowOption:Hide()
  end
  targetOption:SetChecked(not db.combat)
  miniOption:SetChecked(db.minimap~=false)
@@ -1473,7 +1432,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if missing==nil then return 'unknown' end
    return missing and 'missing' or 'active'
   end
-  print('FNS 1.28.5',scanStatus)
+  print('FNS 1.29.0',scanStatus)
   print('Trueshot Aura',status('trueshot',trueshotID,missingTrueshot))
   print('Aspect of the Hawk',status('aspect',aspectID,missingAspect))
   if not enabled('sting') then print('Serpent Sting disabled')
@@ -1484,7 +1443,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  elseif cmd=='why' then
-  print('FNS 1.28.5',db.spec,table.concat(db.profiles[db.spec].order,db.spec=='bm' and ' + ' or ' > '))
+  print('FNS 1.29.0',db.spec,table.concat(db.profiles[db.spec].order,db.spec=='bm' and ' + ' or ' > '))
   if UnitExists('target') then
    print('Mark',aura('mark') and 'active' or 'missing','Sting',aura('sting') and 'active' or 'missing')
   end
@@ -1494,17 +1453,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    local n=activeHawks()
    print('Active Hawks',n,hawkSource,'first expiry',firstExpiry and ('%.1fs'):format(firstExpiry-now()) or 'unknown')
    if hawkNext then print('Arcane used, waiting for next Summon Hawk') end
-   nextHawkCheck=0
-   syncHawks()
    print('Blizzard summon row',hawkStatus)
-   if nativeRow and safe(rowAnchor,nativeRow) and safe(nativeRow.IsShown,nativeRow) then
-    local ax,ay=nativeRow:GetCenter()
-    local bx,by=F:GetCenter()
-    if public(ax) and public(ay) and public(bx) and public(by) and ax and ay and bx and by then
-     local ratio=nativeRow:GetEffectiveScale()/F:GetEffectiveScale()
-     print(string.format('Row offset from BM center: %.0f, %.0f',ax*ratio-bx,ay*ratio-by))
-    end
-   end
   end
   if db.spec=='mm' then
    local delay,reason=shotDelay('sniper',false)
@@ -1523,6 +1472,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
  elseif cmd=='combat' then db.combat=not db.combat
  elseif cmd=='priority' then
   if arg~='aimed' and arg~='arcane' then print('/fns priority aimed | arcane'); return end
+  initOrder('mm')
   local order=db.profiles.mm.order
   local first,last
   for i,k in ipairs(order) do
@@ -1530,6 +1480,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
     if first then last=i else first=i end
    end
   end
+  if not first or not last then return end
   if order[first]~=arg then order[first],order[last]=order[last],order[first] end
   db.aimedFirst=arg=='aimed'
   print('FNS MM priority:',table.concat(order,' > '))
