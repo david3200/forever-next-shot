@@ -5,15 +5,44 @@ spells.hawk={'Hawk',1293241,6}
 -- A login during combat can defer the first spellbook scan.
 for _,spell in pairs(spells) do spell.id,spell.known=spell[2],false end
 local ends, targets, byID={}, {}, {}
-local db, current, epoch, elapsed=nil,nil,0,0
+local db, current, epoch=nil,nil,0
 local function public(v) return not issecretvalue or not issecretvalue(v) end
-local function safe(fn,...) if not fn then return nil end local ok,v=pcall(fn,...) if ok and public(v) then return v end end
+-- Optional APIs can be absent or return a secret. Surface actual API errors.
+local function read(fn,...)
+ if fn then
+  local value=fn(...)
+  if public(value) then return value end
+ end
+ return nil
+end
 local function now() return GetTime() end
+local work={auras={},ranges={},unknown={},texts={}}
+function work.wake(at)
+ if at and at<math.huge and at>now() and (not work.deadline or at<work.deadline) then work.deadline=at end
+end
+function work.countdown(text,remaining,step)
+ if remaining<=0 then text:SetText(''); return end
+ work.texts[text]={finish=now()+remaining,step=step}
+end
+-- Only touch timer labels between actual display changes.
+function work.tick()
+ local delay
+ for text,item in pairs(work.texts) do
+  local left=item.finish-now()
+  if left<=0 then text:SetText(''); work.texts[text]=nil
+  else
+   local n=math.ceil(left/item.step)
+   text:SetText(item.step==1 and tostring(n) or ('%.1f'):format(n*item.step))
+   delay=math.min(delay or 1,left-(n-1)*item.step)
+  end
+ end
+ work.clock=delay and C_Timer.NewTimer(math.max(.02,delay+.002),work.tick) or nil
+end
 -- Keep the same record if the target GUID becomes restricted on combat entry.
 -- Forget the association on every target change, including unknown targets.
 local currentGUID
 local function targetKey()
- local guid=safe(UnitGUID,'target')
+ local guid=read(UnitGUID,'target')
  if guid and not currentGUID and targets[epoch] then
   targets[guid],targets[epoch]=targets[epoch],nil
  end
@@ -42,19 +71,32 @@ local function family(id,name)
 end
 local trueshotID,aspectID,autoID
 local buffsScanned,missingTrueshot,missingAspect
-local buffRetry,scanStatus=0,'not scanned'
+local scanStatus='not scanned'
 local buffTextures={}
 local function scanBuffs()
  if not trueshotID and not aspectID then return end
- if buffsScanned and (not buffRetry or now()<buffRetry) then return end
+ if buffsScanned then return end
  buffsScanned=true
- buffRetry=now()+1
  scanStatus='limited scan (last known or estimated)'
- if not C_UnitAuras or not C_UnitAuras.GetAuraDataByIndex then return end
+ if not C_UnitAuras then return end
+ -- A direct hit is conclusive. A miss may be a lower rank from another hunter.
+ if C_UnitAuras.GetPlayerAuraBySpellID and not InCombatLockdown()
+    and not (C_Secrets and C_Secrets.ShouldAurasBeSecret and C_Secrets.ShouldAurasBeSecret()) then
+  local function present(key)
+   for _,id in ipairs(registry[key]) do
+    if read(C_UnitAuras.GetPlayerAuraBySpellID,id) then return true end
+   end
+   return false
+  end
+  missingTrueshot=trueshotID and not present('trueshot')
+  missingAspect=aspectID and not present('aspect')
+  scanStatus='player aura lookup'
+  return
+ end
+ if not C_UnitAuras.GetAuraDataByIndex then return end
  local trueshot,aspect,complete=false,false,true
  for i=1,255 do
-  local ok,a=pcall(C_UnitAuras.GetAuraDataByIndex,'player',i,'HELPFUL')
-  if not ok then break end
+  local a=C_UnitAuras.GetAuraDataByIndex('player',i,'HELPFUL')
   if not public(a) then
    complete=false
   elseif not a then
@@ -62,7 +104,6 @@ local function scanBuffs()
    if complete and (i>1 or not InCombatLockdown()) then
     missingTrueshot,missingAspect=not trueshot,not aspect
     scanStatus='readable scan'
-    buffRetry=nil
    end
    break
   else
@@ -79,7 +120,6 @@ local function scanBuffs()
  if trueshot then missingTrueshot=false end
  if aspect then missingAspect=false end
  if trueshot and aspect then
-  buffRetry=nil
   scanStatus='both buffs visible'
  end
 end
@@ -103,7 +143,7 @@ local function resolve()
  for key,ranks in pairs(registry) do
   for _,id in ipairs(ranks) do
    byID[id]=key
-   local name=safe(C_Spell.GetSpellName,id)
+   local name=read(C_Spell.GetSpellName,id)
    if name and name~='' then localized[name]=key end
   end
  end
@@ -119,7 +159,7 @@ local function resolve()
      if info.itemType==Enum.SpellBookItemType.Spell and not info.isPassive and not info.isOffSpec then
       learned[id]=true
       if not byID[id] then
-       local key=localized[safe(C_Spell.GetSpellName,id)]
+       local key=localized[read(C_Spell.GetSpellName,id)]
        if key then byID[id]=key; selected[key]=id end
       end
      else excluded[id]=true end
@@ -140,16 +180,27 @@ local function resolve()
   s.id=selected[k] or s[2]
   s.known=selected[k]~=nil
  end
+ wipe(work.auras)
+ if C_Spell.EnableSpellRangeCheck then
+  local wanted={}
+  if selected.auto then wanted[selected.auto]=true end
+  for _,key in ipairs({'arcane','aimed','sniper','hawk'}) do
+   if selected[key] then wanted[selected[key]]=true end
+  end
+  for id in pairs(work.ranges) do if not wanted[id] then C_Spell.EnableSpellRangeCheck(id,false) end end
+  for id in pairs(wanted) do if not work.ranges[id] then C_Spell.EnableSpellRangeCheck(id,true) end end
+  work.ranges=wanted
+ end
  traps={}
  for _,key in ipairs({'freezing','frost','explosive','immolation'}) do
   if selected[key] then traps[#traps+1]=selected[key] end
  end
  burstIDs.rapid,burstIDs.wrath=selected.rapid,selected.wrath
  trueshotID,aspectID,autoID=selected.trueshot,selected.aspect,selected.auto
- buffsScanned,buffRetry=false,0
+ buffsScanned=false
  missingTrueshot,missingAspect=nil,nil
  for _,id in pairs({trueshotID,aspectID}) do
-  buffTextures[id]=safe(C_Spell.GetSpellTexture,id) or buffTextures[id]
+  buffTextures[id]=read(C_Spell.GetSpellTexture,id) or buffTextures[id]
  end
 end
 -- Keep the original interval so a swipe starts at the correct angle even
@@ -157,7 +208,16 @@ end
 local durations,swipeStarts,swipeLengths={},{},{}
 local function cooldown(k)
  local s=spells[k]
- local c=safe(C_Spell.GetSpellCooldown,s.id)
+ local c=read(C_Spell.GetSpellCooldown,s.id)
+ work.unknown[k]=nil
+ if c and public(c.isEnabled) and (c.isEnabled==false or c.isEnabled==0) then
+  work.unknown[k]=true
+  return math.huge
+ end
+ if c and public(c.isActive) and c.isActive==false then
+  ends[k],durations[k]=nil,nil
+  return 0
+ end
  local finish=ends[k] or 0
  local length=durations[k] or s[3]
  if c and public(c.startTime) and public(c.duration) and type(c.startTime)=='number' and type(c.duration)=='number' then
@@ -171,6 +231,11 @@ local function cooldown(k)
    finish,length=stop,c.duration
   end
  end
+ if c and public(c.isActive) and c.isActive==true and finish<=now() then
+  work.unknown[k]=true
+  return math.huge
+ end
+ work.wake(finish)
  swipeStarts[k],swipeLengths[k]=finish-length,length
  return math.max(0,finish-now())
 end
@@ -179,10 +244,12 @@ local function shotDelay(k,rangePreview)
  local s=spells[k]
  if not enabled(k) then return nil,'disabled' end
  if not s.known then return nil,'not learned' end
- local blocked=safe(C_Spell.IsSpellInRange,s.id,'target')==false
+ local blocked=read(C_Spell.IsSpellInRange,s.id,'target')==false
  if blocked~=rangePreview then return nil,blocked and 'out of range' or 'not in range preview' end
- if not blocked and safe(C_Spell.IsSpellUsable,s.id)==false then return nil,'unusable' end
- return cooldown(k)
+ if not blocked and read(C_Spell.IsSpellUsable,s.id)==false then return nil,'unusable' end
+ local delay=cooldown(k)
+ if delay==math.huge then return delay,'cooldown timing unavailable' end
+ return delay
 end
 local stingStatus='not scanned'
 local function removedDebuffs(info)
@@ -200,7 +267,33 @@ local function removedDebuffs(info)
   end
  end
 end
-local function aura(k)
+-- Skip unrelated target changes only when the delta is fully readable.
+function work.targetChanged(info)
+ if not public(info) or type(info)~='table' or not public(info.isFullUpdate) or info.isFullUpdate then return true end
+ if not public(info.addedAuras) or not public(info.updatedAuraInstanceIDs) or not public(info.removedAuraInstanceIDs) then return true end
+ if not info.addedAuras and not info.updatedAuraInstanceIDs and not info.removedAuraInstanceIDs then return true end
+ local mark,sting=work.auras.mark,work.auras.sting
+ if not mark or not sting or (mark.active and not mark.instance) or (sting.active and not sting.instance) then return true end
+ local added=info.addedAuras
+ if added then
+  for _,a in ipairs(added) do
+   if not public(a) or not public(a.spellId) or not a.spellId then return true end
+   local key=byID[a.spellId]
+   if not key and public(a.name) then key=localized[a.name] end
+   if key=='mark' or key=='sting' then return true end
+  end
+ end
+ for _,field in ipairs({'updatedAuraInstanceIDs','removedAuraInstanceIDs'}) do
+  local ids=info[field]
+  if ids then
+   for _,id in ipairs(ids) do
+    if not public(id) or id==mark.instance or id==sting.instance then return true end
+   end
+  end
+ end
+ return false
+end
+local function scanTargetAura(k)
  local s=spells[k]
  local key=targetKey()
  local t=targets[key] or {}
@@ -210,8 +303,7 @@ local function aura(k)
  local readable,complete,nonempty=true,false,false
  if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
   for i=1,40 do
-   local ok,a=pcall(C_UnitAuras.GetAuraDataByIndex,'target',i,sting and 'HARMFUL|PLAYER' or 'HARMFUL')
-   if not ok then break end
+   local a=C_UnitAuras.GetAuraDataByIndex('target',i,sting and 'HARMFUL|PLAYER' or 'HARMFUL')
    if not public(a) then
     readable=false
    elseif not a then
@@ -235,7 +327,7 @@ local function aura(k)
        if public(a.auraInstanceID) then t.stingInstance=a.auraInstanceID end
        stingStatus=timed and 'active (confirmed)' or 'active (expiration hidden)'
       end
-      return true,t[k],not timed
+      return true,t[k],not timed,public(a.auraInstanceID) and a.auraInstanceID
      end
     end
    end
@@ -254,6 +346,20 @@ local function aura(k)
   else stingStatus='unconfirmed (no active timer)' end
  end
  return active,t[k],true
+end
+local function aura(k)
+ local cached=work.auras[k]
+ if not cached or (cached.refresh and cached.refresh<=now()) then
+  local active,expiry,estimated,instance=scanTargetAura(k)
+  local record=targets[targetKey()]
+  local pending=k=='sting' and record and record.stingPending
+  cached={active=active,expiry=expiry,estimated=estimated,instance=instance}
+  if active and expiry and expiry>now() then cached.refresh=expiry end
+  if pending and pending>now() then cached.refresh=math.min(pending,cached.refresh or pending) end
+  work.auras[k]=cached
+ end
+ work.wake(cached.refresh)
+ return cached.active,cached.expiry,cached.estimated
 end
 F:SetSize(64,64); F:SetPoint('CENTER',UIParent,'CENTER',0,-120); F:SetMovable(true); F:EnableMouse(false); F:RegisterForDrag('LeftButton'); F:SetClampedToScreen(true)
 local tex=F:CreateTexture(nil,'ARTWORK'); tex:SetAllPoints(); tex:SetTexCoord(.07,.93,.07,.93)
@@ -295,10 +401,20 @@ local function cooldownOverlay(parent)
  local lastStart,lastLength
  local function paint(k,remaining)
   if not k or not remaining or remaining<=0 then
-   if lastStart then swipe:Clear(); swipe:Hide() end
+   if swipe:IsShown() then swipe:Clear(); swipe:Hide() end
    lastStart,lastLength=nil,nil
    return
   end
+  if swipe.SetCooldownFromDurationObject and C_Spell.GetSpellCooldownDuration then
+   local duration=C_Spell.GetSpellCooldownDuration(spells[k].id)
+   if duration then
+    swipe:SetCooldownFromDurationObject(duration)
+    swipe:Show()
+    lastStart,lastLength=nil,nil
+    return
+   end
+  end
+  if work.unknown[k] then swipe:Hide(); lastStart=nil; return end
   local start,length=swipeStarts[k],swipeLengths[k]
   if start~=lastStart or length~=lastLength then
    swipe:SetCooldown(start,length)
@@ -353,7 +469,7 @@ local function updateBuffBadge()
   if trueshotID and enabled('trueshot') and missingTrueshot then id=trueshotID
   elseif aspectID and enabled('aspect') and missingAspect then id=aspectID end
  end
- local icon=id and (buffTextures[id] or safe(C_Spell.GetSpellTexture,id))
+ local icon=id and (buffTextures[id] or read(C_Spell.GetSpellTexture,id))
  if not icon then buffBadge:Hide(); return end
  buffIcon:SetTexture(icon)
  buffBadge:Show()
@@ -374,25 +490,25 @@ local function spellStatus(cd)
  return offCooldown(cd.startTime,cd.duration)
 end
 local function readySpell(id)
- return spellStatus(safe(C_Spell.GetSpellCooldown,id))
+ return spellStatus(read(C_Spell.GetSpellCooldown,id))
 end
 local function burstIcon(key)
  local id=burstIDs[key]
  if not id or not enabled(key) then return end
  if not readySpell(id) then return end
- if safe(C_Spell.IsSpellUsable,id)==false then return end
- return safe(C_Spell.GetSpellTexture,id)
+ if read(C_Spell.IsSpellUsable,id)==false then return end
+ return read(C_Spell.GetSpellTexture,id)
 end
 local function trinketIcon(slot)
- local id=safe(GetInventoryItemID,'player',slot)
- if not id or not safe(C_Item and C_Item.GetItemSpell or GetItemSpell,id) then return end
+ local id=read(GetInventoryItemID,'player',slot)
+ if not id or not read(C_Item and C_Item.GetItemSpell or GetItemSpell,id) then return end
  if not GetInventoryItemCooldown then return end
- local ok,start,duration,active=pcall(GetInventoryItemCooldown,'player',slot)
- if not ok or not public(active) or (active~=1 and active~=true) then return end
+ local start,duration,active=GetInventoryItemCooldown('player',slot)
+ if not public(active) or (active~=1 and active~=true) then return end
  if not offCooldown(start,duration) then return end
  local usable=C_Item and C_Item.IsUsableItem or IsUsableItem
- if usable and safe(usable,id)~=true then return end
- return safe(GetInventoryItemTexture,'player',slot)
+ if usable and read(usable,id)~=true then return end
+ return read(GetInventoryItemTexture,'player',slot)
 end
 -- Keep a stable slot order and rotate only while several cooldowns are ready.
 local icons={}
@@ -413,6 +529,7 @@ local function updateBadge()
   rotateAt=time+2
  end
  if selected==0 then badge:Hide(); return end
+ for i=1,4 do if i~=selected and icons[i] then work.wake(rotateAt); break end end
  badgeIcon:SetTexture(icons[selected])
  badge:Show()
 end
@@ -553,7 +670,7 @@ local function show(k,delay,auraOnly,outOfRange)
  mainSwipe(k,delay)
  local waiting=delay and delay>0
  local id=k and spells[k].id or (not auraOnly and autoID)
- local icon=id and safe(C_Spell.GetSpellTexture,id)
+ local icon=id and read(C_Spell.GetSpellTexture,id)
  border:SetAlpha(auraOnly and .25 or 1)
  tex:SetTexture(icon or (k and 134400 or nil))
  if outOfRange and icon and not waiting then
@@ -565,49 +682,25 @@ local function show(k,delay,auraOnly,outOfRange)
  local brightness=waiting and .9 or 1
  tex:SetVertexColor(brightness,brightness,brightness)
  label:SetText(not auraOnly and db.labels and (k and spells[k][1] or (id and 'Auto Shot' or 'Wait')) or '')
- hint:SetText(waiting and string.format('%.1f',math.ceil(delay*10)/10) or '')
+ work.countdown(hint,delay and delay<math.huge and delay or 0,.1)
  F:Show()
 end
-local mini=CreateFrame('Button','ForeverNextShotMinimapButton',Minimap)
-mini:Hide()
-mini:SetSize(32,32)
-mini:SetFrameStrata('MEDIUM')
-mini:SetFrameLevel(Minimap:GetFrameLevel()+10)
-mini:RegisterForDrag('LeftButton')
-mini:SetHighlightTexture('Interface/Minimap/UI-Minimap-ZoomButton-Highlight')
-local miniIcon=mini:CreateTexture(nil,'ARTWORK')
-miniIcon:SetSize(20,20)
-miniIcon:SetPoint('CENTER')
-miniIcon:SetTexture('Interface/Icons/Ability_Hunter_CriticalShot')
-local ring=mini:CreateTexture(nil,'OVERLAY')
-ring:SetSize(54,54)
-ring:SetPoint('TOPLEFT')
-ring:SetTexture('Interface/Minimap/MiniMap-TrackingBorder')
-local function positionMini()
- local angle=db.minimapAngle or math.rad(220)
- mini:ClearAllPoints()
- mini:SetPoint('CENTER',Minimap,'CENTER',math.cos(angle)*Minimap:GetWidth()/2,math.sin(angle)*Minimap:GetHeight()/2)
-end
-local function dragMini()
- local x,y=GetCursorPosition()
- local cx,cy=Minimap:GetCenter()
- local scale=Minimap:GetEffectiveScale()
- if not cx or not cy then return end
- db.minimapAngle=math.atan2(y/scale-cy,x/scale-cx)
- positionMini()
-end
-mini:SetScript('OnDragStart',function(self) self:SetScript('OnUpdate',dragMini) end)
-mini:SetScript('OnDragStop',function(self) self:SetScript('OnUpdate',nil) end)
-mini:SetScript('OnHide',function(self) self:SetScript('OnUpdate',nil) end)
-mini:SetScript('OnEnter',function(self)
- GameTooltip:SetOwner(self,'ANCHOR_LEFT')
- GameTooltip:SetText('Forever Next Shot')
- GameTooltip:AddLine('Click for settings. Drag to move.',1,1,1)
- GameTooltip:Show()
-end)
-mini:SetScript('OnLeave',function() GameTooltip:Hide() end)
 local function syncMini()
- if db.minimap==false then mini:Hide() else positionMini(); mini:Show() end
+ local name='ForeverNextShot'
+ local icon=LibStub('LibDBIcon-1.0')
+ local broker=LibStub('LibDataBroker-1.1')
+ if not work.launcher then
+  db.icon=db.icon or {minimapPos=math.deg(db.minimapAngle or math.rad(220))%360}
+  db.icon.hide=db.minimap==false
+  work.launcher=broker:NewDataObject(name,{
+   type='launcher',label='Forever Next Shot',icon='Interface/Icons/Ability_Hunter_CriticalShot',
+   OnClick=work.toggleSettings,
+   OnTooltipShow=function(tip) tip:AddLine('Forever Next Shot'); tip:AddLine('Click for settings. Drag to move.') end,
+  })
+  icon:Register(name,work.launcher,db.icon)
+ end
+ db.icon.hide=db.minimap==false
+ if db.icon.hide then icon:Hide(name) else icon:Show(name) end
 end
 local defaults={mm={'arcane','aimed'},bm={'hawk','aimed'}}
 local function initOrder(spec)
@@ -744,16 +837,16 @@ local function clearHawks()
 end
 local function activeHawks()
  local t=now()
- if t<nextScan then return liveHawks end
- nextScan=t+.2
+ if t<nextScan then work.wake(nextScan); return liveHawks end
+ nextScan=math.huge
  wipe(hawkTimes)
  local estimated=(olderHawk>t and 1 or 0)+(newerHawk>t and 1 or 0)
  local found,complete=0,true
  local earliest,timed=nil,0
  if GetTotemInfo then
   for slot=1,MAX_TOTEMS or 4 do
-   local ok,active,name,start,duration,_,_,id=pcall(GetTotemInfo,slot)
-   if not ok or not public(active) or active==nil then
+   local active,name,start,duration,_,_,id=GetTotemInfo(slot)
+   if not public(active) or active==nil then
     complete=false
    elseif active then
     local named=public(name) and type(name)=='string' and name~=''
@@ -782,12 +875,22 @@ local function activeHawks()
   if timed>=2 then firstExpiry=earliest
   elseif estimated>=2 then firstExpiry=math.min(earliest or olderHawk,olderHawk) end
  end
+ if earliest then nextScan=earliest end
+ if hawkSource=='estimated' then
+  for _,expiry in ipairs({olderHawk,newerHawk,castAt+.51}) do
+   if expiry>t then nextScan=math.min(nextScan,expiry) end
+  end
+ end
+ if nextScan<math.huge then work.wake(nextScan) end
  return liveHawks
 end
 local function arcaneWindow(delay)
  -- Two 18s Hawks summoned 6s apart leave 6s at the normal filler slot.
  -- Allow one second of drift before reserving this cast for a refresh.
- return activeHawks()>=2 and firstExpiry~=nil and firstExpiry-now()-delay>=spells.hawk[3]-1
+ if activeHawks()<2 or not firstExpiry then return false end
+ local cutoff=firstExpiry-spells.hawk[3]+1
+ work.wake(cutoff+.01)
+ return now()+delay<=cutoff
 end
 local function paintTile(tile,k,preview)
  local s=spells[k]
@@ -800,16 +903,15 @@ local function paintTile(tile,k,preview)
    k,s='arcane',spells.arcane
   end
  end
- tile.outOfRange=not preview and safe(C_Spell.IsSpellInRange,s.id,'target')==false
- local blocked=tile.outOfRange or (not preview and safe(C_Spell.IsSpellUsable,s.id)==false)
- tile.icon:SetTexture(safe(C_Spell.GetSpellTexture,s.id) or 134400)
+ tile.outOfRange=not preview and read(C_Spell.IsSpellInRange,s.id,'target')==false
+ local blocked=tile.outOfRange or (not preview and read(C_Spell.IsSpellUsable,s.id)==false)
+ tile.icon:SetTexture(read(C_Spell.GetSpellTexture,s.id) or 134400)
  tile.icon:SetDesaturated(delay>0 or blocked)
  tile.swipe(source,delay)
  -- Keep the icon opaque so the aura glow cannot tint gray pixels.
  local brightness=delay>0 and .9 or (blocked and .75 or 1)
  tile.icon:SetVertexColor(brightness,brightness,brightness)
- local seconds=math.ceil(delay)
- tile.timer:SetText(delay>0 and tostring(seconds) or '')
+ work.countdown(tile.timer,delay<math.huge and delay or 0,1)
  tile.name:SetText(db.labels and not preview and (k=='hawk' and 'Hawk' or k=='arcane' and 'Arcane' or 'Aimed') or '')
  tile:Show()
 end
@@ -851,7 +953,7 @@ local function updateSniperBadge()
   sniperBadge:Hide()
   return false
  end
- sniperIcon:SetTexture(safe(C_Spell.GetSpellTexture,spells.sniper.id) or 134400)
+ sniperIcon:SetTexture(read(C_Spell.GetSpellTexture,spells.sniper.id) or 134400)
  sniperBadge:Show()
  return true
 end
@@ -864,9 +966,12 @@ local function updateTrapBadge()
   for offset=0,#traps-1 do
    local index=(first+offset)%#traps+1
    local id=traps[index]
-   local icon=readySpell(id) and safe(C_Spell.GetSpellTexture,id)
+   local icon=readySpell(id) and read(C_Spell.GetSpellTexture,id)
    if icon then
     if index~=trapSlot or time>=trapRotateAt then trapRotateAt=time+2 end
+    for _,other in ipairs(traps) do
+     if other~=id and readySpell(other) then work.wake(trapRotateAt); break end
+    end
     trapSlot=index
     trapIcon:SetTexture(icon)
     trapBadge:Show()
@@ -895,16 +1000,16 @@ local function buildSamples()
   if texture then list[#list+1]={key,texture} end
  end
  local function spell(list,key,id)
-  if id then add(list,key,safe(C_Spell.GetSpellTexture,id)) end
+  if id then add(list,key,read(C_Spell.GetSpellTexture,id)) end
  end
  spell(samples.buffs,'trueshot',trueshotID)
  spell(samples.buffs,'aspect',aspectID)
  spell(samples.cooldowns,'wrath',burstIDs.wrath)
  spell(samples.cooldowns,'rapid',burstIDs.rapid)
  for slot=13,14 do
-  local id=safe(GetInventoryItemID,'player',slot)
-  if id and safe(C_Item and C_Item.GetItemSpell or GetItemSpell,id) then
-   add(samples.cooldowns,'trinkets',safe(GetInventoryItemTexture,'player',slot))
+  local id=read(GetInventoryItemID,'player',slot)
+  if id and read(C_Item and C_Item.GetItemSpell or GetItemSpell,id) then
+   add(samples.cooldowns,'trinkets',read(GetInventoryItemTexture,'player',slot))
   end
  end
  for _,id in ipairs(traps) do spell(samples.traps,'traps',id) end
@@ -920,7 +1025,7 @@ local function previewBadges()
  sample(buffBadge,buffIcon,samples.buffs,'Interface/Icons/Ability_TrueShot')
  sample(badge,badgeIcon,samples.cooldowns,'Interface/Icons/Ability_Hunter_RunningShot')
  sample(trapBadge,trapIcon,samples.traps,'Interface/Icons/Spell_Frost_FreezingBreath')
- sniperIcon:SetTexture(safe(C_Spell.GetSpellTexture,spells.sniper.id) or 134400)
+ sniperIcon:SetTexture(read(C_Spell.GetSpellTexture,spells.sniper.id) or 134400)
  sniperBadge:SetAlpha(db.spec=='mm' and enabled('sniper') and spells.sniper.known and 1 or .5)
  sniperBadge:Show()
  glow(enabled('mark'),enabled('sting'))
@@ -968,6 +1073,7 @@ for _,slot in ipairs(hawkRow.slots) do
 end
 local debuffs=portraitRow(aimedTile)
 local function paintDebuff(slot,k,active,expires,estimated)
+ if slot.native then slot.native:Hide() end
  if not active then slot:Hide(); return end
  local remaining=math.ceil((expires or 0)-now())
  local value='?'
@@ -976,7 +1082,30 @@ local function paintDebuff(slot,k,active,expires,estimated)
   else value=remaining..' s' end
   if estimated then value='~'..value end
  end
- slot.icon:SetTexture(safe(C_Spell.GetSpellTexture,spells[k].id) or 134400)
+ slot.icon:SetTexture(read(C_Spell.GetSpellTexture,spells[k].id) or 134400)
+ -- Route restricted aura durations straight into a native countdown widget.
+ local entry=work.auras[k]
+ if estimated and entry and entry.instance and C_UnitAuras and C_UnitAuras.GetAuraDuration then
+  if not slot.native then
+   local cd=CreateFrame('Cooldown',nil,slot,'CooldownFrameTemplate')
+   cd:SetAllPoints(slot.icon)
+   cd:EnableMouse(false)
+   cd:SetDrawEdge(false)
+   cd:SetDrawSwipe(false)
+   cd:SetHideCountdownNumbers(false)
+   cd:Hide()
+   slot.native=cd
+  end
+  if slot.native.SetCooldownFromDurationObject then
+   local obj=C_UnitAuras.GetAuraDuration('target',entry.instance)
+   if obj then
+    slot.native:SetCooldownFromDurationObject(obj)
+    slot.native:Show()
+    value=''
+   end
+  end
+ end
+ if value~='' and remaining>0 and not editing then work.wake(expires-remaining+1) end
  slot.text:SetText(value)
  slot.text:SetScale(#value>=5 and .82 or 1)
  if remaining>0 and remaining<=3 then slot.text:SetTextColor(1,.67,.2)
@@ -1070,7 +1199,7 @@ local function previewIcon()
   glow(false,false)
  end
  rangeTint:Hide()
- if not pair then tex:SetTexture(safe(C_Spell.GetSpellTexture,spells.arcane.id) or 134400) end
+ if not pair then tex:SetTexture(read(C_Spell.GetSpellTexture,spells.arcane.id) or 134400) end
  tex:SetDesaturated(false)
  tex:SetVertexColor(1,1,1)
  border:SetAlpha(1)
@@ -1080,7 +1209,6 @@ local function previewIcon()
 end
 local function updateDisplay()
  if not db then return end
- scanBuffs()
  if db.spec~='bm' then
   hawkTile:Hide(); aimedTile:Hide(); layoutTiles(1)
  end
@@ -1093,10 +1221,12 @@ local function updateDisplay()
   endPlacement()
  end
  if editing then previewIcon(); return end
- if not UnitExists('target') or safe(UnitCanAttack,'player','target')~=true or safe(UnitIsDeadOrGhost,'target')==true or (db.combat and not combat) then
+ work.dead=read(UnitIsDeadOrGhost,'target')==true
+ if not UnitExists('target') or read(UnitCanAttack,'player','target')~=true or work.dead or (db.combat and not combat) then
   F:Hide()
   return
  end
+ scanBuffs()
  local bmActive=db.spec=='bm'
  local hasTiles=bmActive and showBM(false)
  local needsBuff=updateBuffBadge()
@@ -1118,19 +1248,47 @@ local function updateDisplay()
  -- Only preview a blocked shot when no in-range rotation candidate exists.
  upcoming,delay=nextShot(true)
  if upcoming then glow(red,green,true,nil); show(upcoming,delay,false,true); return end
- local autoBlocked=autoID and safe(C_Spell.IsSpellInRange,autoID,'target')==false
+ local autoBlocked=autoID and read(C_Spell.IsSpellInRange,autoID,'target')==false
  glow(red,green,autoBlocked,nil)
- if enabled('auto') and autoID and (autoBlocked or safe(C_Spell.IsSpellUsable,autoID)~=false) then show(nil,nil,false,autoBlocked)
+ if enabled('auto') and autoID and (autoBlocked or read(C_Spell.IsSpellUsable,autoID)~=false) then show(nil,nil,false,autoBlocked)
  elseif trapReady or sniperReady or needsBuff or red or green then show(nil,nil,true)
  else F:Hide() end
 end
 local function update()
+ if work.timer then work.timer:Cancel(); work.timer=nil end
+ if work.clock then work.clock:Cancel(); work.clock=nil end
+ work.deadline=nil
+ wipe(work.texts)
  updateDisplay()
  if db then syncHawks(); paintHawks(editing) end
+ if editing then work.wake(previewStart+(math.floor((now()-previewStart)/2)+1)*2) end
+ if work.deadline then
+  work.timer=C_Timer.NewTimer(math.max(.01,work.deadline-now()+.003),work.queue)
+ end
+ if next(work.texts) then work.tick() end
+end
+function work.flush()
+ work.queued=nil
+ if pendingResolve and not InCombatLockdown() then pendingResolve=false; resolve() end
+ update()
+end
+function work.queue()
+ if work.queued then return end
+ work.queued=true
+ C_Timer.After(0,work.flush)
 end
 F:SetScript('OnEvent',function(self,event,unit,cast,id)
- if (event=='UNIT_AURA' and (not public(unit) or unit=='player')) or event=='PLAYER_REGEN_ENABLED' or event=='PLAYER_REGEN_DISABLED' or event=='PLAYER_ENTERING_WORLD' then
+ if event=='UNIT_HEALTH' and work.dead==(read(UnitIsDeadOrGhost,'target')==true) then return end
+ if event=='UNIT_AURA' then
+  if public(unit) and unit=='player' then buffsScanned=false
+  elseif public(unit) and unit=='target' then
+   if not work.targetChanged(cast) then return end
+   wipe(work.auras)
+  else buffsScanned=false; wipe(work.auras) end
+ elseif event=='PLAYER_REGEN_ENABLED' or event=='PLAYER_REGEN_DISABLED' or event=='PLAYER_ENTERING_WORLD' then
   buffsScanned=false
+  nextScan=0
+  wipe(work.auras)
  end
  if event=='PLAYER_LOGIN' then
   ForeverNextShotDB=ForeverNextShotDB or {}; db=ForeverNextShotDB; db.display=nil; db.lookahead=nil; db.spec=db.spec or 'mm'; db.profiles=db.profiles or {mm={mark=db.mark~=false},bm={}}; db.profiles.mm=db.profiles.mm or {}; db.profiles.bm=db.profiles.bm or {};  if db.locked==nil then db.locked=false end; if db.mark==nil then db.mark=true end; if db.labels==nil then db.labels=false end; if db.combat==nil then db.combat=false end; self:SetSize(db.size or 64,db.size or 64); if db.point then self:ClearAllPoints(); self:SetPoint(db.point[1],UIParent,db.point[2],db.point[3],db.point[4]) end; setLocked(db.locked); resolve()
@@ -1138,16 +1296,12 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
   syncMini()
  elseif not db then return
  elseif event=='SPELLS_CHANGED' or event=='PLAYER_TALENT_UPDATE' then
-  pendingResolve=InCombatLockdown()
-  if not pendingResolve then resolve() end
+  pendingResolve=true
  elseif event=='PLAYER_DEAD' then clearHawks()
- elseif event=='PLAYER_TOTEM_UPDATE' or event=='PLAYER_REGEN_ENABLED' then
-  if event=='PLAYER_REGEN_ENABLED' and pendingResolve then
-   pendingResolve=false
-   resolve()
-  end
+ elseif event=='PLAYER_TOTEM_UPDATE' then
   nextScan=0
  elseif event=='PLAYER_TARGET_CHANGED' then
+  wipe(work.auras)
   -- Anonymous records cannot survive a target switch. Keep GUIDs only
   -- while a debuff or in-flight Sting can still matter on a return visit.
   local time=now()
@@ -1161,7 +1315,7 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
  elseif event=='UNIT_AURA' and public(unit) and unit=='target' then
   removedDebuffs(cast)
  elseif event=='UNIT_SPELLCAST_SUCCEEDED' and public(unit) and unit=='player' and public(id) and id then
-  local key=byID[id] or localized[safe(C_Spell.GetSpellName,id)]
+  local key=byID[id] or localized[read(C_Spell.GetSpellName,id)]
   buffCast(key)
   local k=key=='multi' and 'aimed' or key
   local s=spells[k]
@@ -1169,6 +1323,7 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
    if k=='sting' or k=='mark' then
     local key=targetKey()
     targets[key]=targets[key] or {}
+    work.auras[k]=nil
     targets[key][k]=now()+s[3]
     if k=='sting' then
      targets[key].stingPending=now()+1.5
@@ -1176,8 +1331,8 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
     end
    else
     -- Use the actual cast rank, including Multi-Shot on the Aimed Shot timer.
-    local cd=safe(C_Spell.GetSpellCooldown,id)
-    local base=safe(C_Spell.GetSpellBaseCooldown or GetSpellBaseCooldown,id)
+    local cd=read(C_Spell.GetSpellCooldown,id)
+    local base=read(C_Spell.GetSpellBaseCooldown or GetSpellBaseCooldown,id)
     local duration=type(base)=='number' and base>0 and base/1000 or s[3]
     local start=now()
     if cd and public(cd.duration) and type(cd.duration)=='number' and cd.duration>1.6 then
@@ -1198,11 +1353,20 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
    end
   end
  end
- update()
+ work.queue()
 end)
-for _,e in ipairs({'PLAYER_LOGIN','PLAYER_DEAD','PLAYER_TOTEM_UPDATE','PLAYER_ENTERING_WORLD','SPELLS_CHANGED','PLAYER_TALENT_UPDATE','PLAYER_TARGET_CHANGED','UNIT_AURA','UNIT_SPELLCAST_SUCCEEDED','SPELL_UPDATE_COOLDOWN','PLAYER_REGEN_ENABLED','PLAYER_REGEN_DISABLED'}) do F:RegisterEvent(e) end
-local driver=CreateFrame('Frame')
-driver:SetScript('OnUpdate',function(_,dt) elapsed=elapsed+dt; if elapsed>=.12 then elapsed=0; update() end end)
+for _,e in ipairs({'PLAYER_LOGIN','PLAYER_DEAD','PLAYER_TOTEM_UPDATE','PLAYER_ENTERING_WORLD',
+ 'SPELLS_CHANGED','PLAYER_TALENT_UPDATE','PLAYER_TARGET_CHANGED','SPELL_UPDATE_COOLDOWN',
+ 'SPELL_UPDATE_USABLE','BAG_UPDATE_COOLDOWN','PLAYER_EQUIPMENT_CHANGED','PLAYER_REGEN_ENABLED',
+ 'PLAYER_REGEN_DISABLED','PLAYER_ALIVE','PLAYER_UNGHOST'}) do
+ F:RegisterEvent(e)
+end
+if C_Spell.EnableSpellRangeCheck then F:RegisterEvent('SPELL_RANGE_CHECK_UPDATE') end
+F:RegisterUnitEvent('UNIT_AURA','player','target')
+F:RegisterUnitEvent('UNIT_SPELLCAST_SUCCEEDED','player')
+F:RegisterUnitEvent('UNIT_FLAGS','target','player')
+F:RegisterUnitEvent('UNIT_FACTION','target','player')
+F:RegisterUnitEvent('UNIT_HEALTH','target')
 local panel=CreateFrame('Frame','ForeverNextShotSettings',UIParent,'BasicFrameTemplateWithInset')
 panel:SetSize(330,682)
 panel:SetClampedToScreen(true)
@@ -1462,7 +1626,7 @@ end
 local function toggleSettings()
  if panel:IsShown() then panel:Hide() else refresh(); panel:Show() end
 end
-mini:SetScript('OnClick',toggleSettings)
+work.toggleSettings=toggleSettings
 SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
  if not db then return end
  local cmd,arg=msg:match('^(%S*)%s*(.-)$'); cmd=cmd:lower()
@@ -1480,33 +1644,35 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    local detail=timing(cd.startTime,cd.duration,cd.isEnabled)
    return state and state~=detail and (state..' ('..detail..')') or detail
   end
-  print('FNS',db.spec,'combat',InCombatLockdown(),'display',F:IsShown(),'badge',badge:IsShown(),'attackable target',safe(UnitCanAttack,'player','target')==true)
+  print('FNS',db.spec,'combat',InCombatLockdown(),'display',F:IsShown(),'badge',badge:IsShown(),'attackable target',read(UnitCanAttack,'player','target')==true)
   for key,name in pairs({wrath='Bestial Wrath',rapid='Rapid Fire'}) do
    local id=burstIDs[key]
-   local cd=id and safe(C_Spell.GetSpellCooldown,id)
+   local cd=id and read(C_Spell.GetSpellCooldown,id)
    print(name,not enabled(key) and 'disabled' or not id and 'not found in spellbook'
     or describe(cd),
-    'usable',id and tostring((safe(C_Spell.IsSpellUsable,id))) or 'unknown')
+    'usable',id and tostring((read(C_Spell.IsSpellUsable,id))) or 'unknown')
   end
   print('Traps',enabled('traps') and 'enabled' or 'disabled','found',#traps,'badge',trapBadge:IsShown())
   for index,id in ipairs(traps) do
-   local cd=safe(C_Spell.GetSpellCooldown,id)
-   print(safe(C_Spell.GetSpellName,id) or id,
+   local cd=read(C_Spell.GetSpellCooldown,id)
+   print(read(C_Spell.GetSpellName,id) or id,
     describe(cd),
-    'icon',safe(C_Spell.GetSpellTexture,id)~=nil,'selected',index==trapSlot)
+    'icon',read(C_Spell.GetSpellTexture,id)~=nil,'selected',index==trapSlot)
   end
   for slot=13,14 do
-   local id=safe(GetInventoryItemID,'player',slot)
-   local ok,start,duration,active=pcall(GetInventoryItemCooldown,'player',slot)
+   local id=read(GetInventoryItemID,'player',slot)
+   local start,duration,active
+   if GetInventoryItemCooldown then start,duration,active=GetInventoryItemCooldown('player',slot) end
    print('Trinket',slot,not enabled('trinkets') and 'disabled' or not id and 'empty'
-    or not safe(C_Item and C_Item.GetItemSpell or GetItemSpell,id) and 'no use spell found'
-    or not ok and 'cooldown unavailable' or timing(start,duration,active),
+    or not read(C_Item and C_Item.GetItemSpell or GetItemSpell,id) and 'no use spell found'
+    or not GetInventoryItemCooldown and 'cooldown unavailable' or timing(start,duration,active),
     'eligible',trinketIcon(slot)~=nil)
   end
   return
  end
  if cmd=='buffs' then
   buffsScanned=false
+  scanBuffs()
   update()
   local function status(key,id,missing)
    if not enabled(key) then return 'disabled' end
@@ -1514,7 +1680,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if missing==nil then return 'unknown' end
    return missing and 'missing' or 'active'
   end
-  print('FNS 1.30.0',scanStatus)
+  print('FNS 1.31.0',scanStatus)
   print('Trueshot Aura',status('trueshot',trueshotID,missingTrueshot))
   print('Aspect of the Hawk',status('aspect',aspectID,missingAspect))
   if not enabled('sting') then print('Serpent Sting disabled')
@@ -1525,7 +1691,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  elseif cmd=='why' then
-  print('FNS 1.30.0',db.spec,table.concat(db.profiles[db.spec].order,db.spec=='bm' and ' + ' or ' > '))
+  print('FNS 1.31.0',db.spec,table.concat(db.profiles[db.spec].order,db.spec=='bm' and ' + ' or ' > '))
   if UnitExists('target') then
    print('Mark',aura('mark') and 'active' or 'missing','Sting',aura('sting') and 'active' or 'missing')
   end
@@ -1566,7 +1732,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   if order[first]~=arg then order[first],order[last]=order[last],order[first] end
   db.aimedFirst=arg=='aimed'
   print('FNS MM priority:',table.concat(order,' > '))
- elseif cmd=='reset' then clearHawks(); targets={}; ends,durations={},{}; F:ClearAllPoints(); F:SetPoint('CENTER',UIParent,'CENTER',0,-120); db.point=nil
+ elseif cmd=='reset' then clearHawks(); wipe(work.auras); targets={}; ends,durations={},{}; F:ClearAllPoints(); F:SetPoint('CENTER',UIParent,'CENTER',0,-120); db.point=nil
  elseif cmd=='minimap' then db.minimap=db.minimap==false; syncMini()
  elseif cmd=='' or cmd=='settings' then toggleSettings(); return
  else print('/fns | buffs | why | mm | bm | toggle <spell> | move | unlock | lock | size | labels | combat | minimap | priority | reset') end
