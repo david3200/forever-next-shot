@@ -5,7 +5,7 @@ spells.hawk={'Hawk',1293241,6}
 -- A login during combat can defer the first spellbook scan.
 for _,spell in pairs(spells) do spell.id,spell.known=spell[2],false end
 local ends, targets, byID={}, {}, {}
-local db, current, epoch=nil,nil,0
+local db,epoch=nil,0
 local function public(v) return not issecretvalue or not issecretvalue(v) end
 -- Optional APIs can be absent or return a secret. Surface actual API errors.
 local function read(fn,...)
@@ -42,12 +42,19 @@ end
 -- Forget the association on every target change, including unknown targets.
 local currentGUID
 local function targetKey()
+ if InCombatLockdown() then return currentGUID or epoch end
  local guid=read(UnitGUID,'target')
  if guid and not currentGUID and targets[epoch] then
   targets[guid],targets[epoch]=targets[epoch],nil
  end
  currentGUID=guid or currentGUID
  return currentGUID or epoch
+end
+-- Restricted aura queries can fail before returning a value. In combat use
+-- cast timers and readable event data unless the client explicitly allows scans.
+function work.canScan()
+ if not InCombatLockdown() then return true end
+ return C_Secrets and C_Secrets.ShouldAurasBeSecret and read(C_Secrets.ShouldAurasBeSecret)==false
 end
 -- Ascending rank order. Keep all ranks indexed for downranked casts and auras.
 local registry={
@@ -78,7 +85,7 @@ local function scanBuffs()
  if buffsScanned then return end
  buffsScanned=true
  scanStatus='limited scan (last known or estimated)'
- if not C_UnitAuras then return end
+ if not C_UnitAuras or not work.canScan() then return end
  -- A direct hit is conclusive. A miss may be a lower rank from another hunter.
  if C_UnitAuras.GetPlayerAuraBySpellID and not InCombatLockdown()
     and not (C_Secrets and C_Secrets.ShouldAurasBeSecret and C_Secrets.ShouldAurasBeSecret()) then
@@ -252,8 +259,35 @@ local function shotDelay(k,rangePreview)
  return delay
 end
 local stingStatus='not scanned'
-local function removedDebuffs(info)
+function work.rememberAura(a)
+ if not public(a) or not a then return end
+ local k=family(public(a.spellId) and a.spellId,public(a.name) and a.name)
+ if k~='mark' and k~='sting' then return end
+ if k=='sting' and (not public(a.sourceUnit) or a.sourceUnit~='player') then return end
+ local key=targetKey()
+ local record=targets[key] or {}
+ targets[key]=record
+ local expiry=a.expirationTime
+ local timed=public(expiry) and type(expiry)=='number' and expiry>0
+ if timed and expiry<=now() then return end
+ record[k]=timed and expiry or now()+spells[k][3]
+ record[k..'Instance']=public(a.auraInstanceID) and a.auraInstanceID or nil
+ record[k..'Pending']=nil
+end
+local function applyDebuffs(info)
  if not public(info) or type(info)~='table' then return end
+ -- Consume readable deltas immediately, before the next-frame scan. The
+ -- indexed list may be restricted even when the update was identifiable.
+ local added=info.addedAuras
+ if public(added) and type(added)=='table' then
+  for _,a in ipairs(added) do work.rememberAura(a) end
+ end
+ local changed=info.updatedAuraInstanceIDs
+ if public(changed) and type(changed)=='table' and work.canScan() and C_UnitAuras and C_UnitAuras.GetAuraDataByAuraInstanceID then
+  for _,id in ipairs(changed) do
+   if public(id) then work.rememberAura(C_UnitAuras.GetAuraDataByAuraInstanceID('target',id)) end
+  end
+ end
  local removed=info.removedAuraInstanceIDs
  if not public(removed) or type(removed)~='table' then return end
  local record=targets[targetKey()]
@@ -263,7 +297,7 @@ local function removedDebuffs(info)
    if id==record.stingInstance then
     record.sting,record.stingInstance,record.stingPending=nil,nil,nil
    end
-   if id==record.markInstance then record.mark,record.markInstance=nil,nil end
+   if id==record.markInstance then record.mark,record.markInstance,record.markPending=nil,nil,nil end
   end
  end
 end
@@ -287,7 +321,8 @@ function work.targetChanged(info)
   local ids=info[field]
   if ids then
    for _,id in ipairs(ids) do
-    if not public(id) or id==mark.instance or id==sting.instance then return true end
+    -- An update can be the first readable notification after application.
+    if field=='updatedAuraInstanceIDs' or not public(id) or id==mark.instance or id==sting.instance then return true end
    end
   end
  end
@@ -300,62 +335,73 @@ local function scanTargetAura(k)
  targets[key]=t
  local time=now()
  local sting=k=='sting'
- local readable,complete,nonempty=true,false,false
- if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
-  for i=1,40 do
-   local a=C_UnitAuras.GetAuraDataByIndex('target',i,sting and 'HARMFUL|PLAYER' or 'HARMFUL')
-   if not public(a) then
-    readable=false
-   elseif not a then
-    complete=readable
-    break
-   else
-    nonempty=true
-    local named=public(a.name) and type(a.name)=='string'
-    local identified=public(a.spellId) and type(a.spellId)=='number'
-    if not named and not identified then readable=false end
-    if family(identified and a.spellId,named and a.name)==k then
-     -- A readable player-filtered match confirms presence even without a timer.
-     local expiry=a.expirationTime
-     local timed=public(expiry) and type(expiry)=='number' and expiry>0
-     if not timed or expiry>time then
-      if timed then t[k]=expiry
-      elseif not t[k] then t[k]=time+s[3] end
-      if not sting and public(a.auraInstanceID) then t.markInstance=a.auraInstanceID end
-      if sting then
-       t.stingPending=nil
-       if public(a.auraInstanceID) then t.stingInstance=a.auraInstanceID end
-       stingStatus=timed and 'active (confirmed)' or 'active (expiration hidden)'
+ local readable,complete=true,false
+ if work.canScan() and C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
+  -- Some clients omit Sting from the player-filtered list. Accept the
+  -- unfiltered fallback only when the source explicitly identifies us.
+  for pass=1,sting and 2 or 1 do
+   local playerFilter=sting and pass==1
+   for i=1,40 do
+    local a=C_UnitAuras.GetAuraDataByIndex('target',i,playerFilter and 'HARMFUL|PLAYER' or 'HARMFUL')
+    if not public(a) then
+     readable=false
+    elseif not a then
+     complete=readable
+     break
+    else
+     local named=public(a.name) and type(a.name)=='string'
+     local identified=public(a.spellId) and type(a.spellId)=='number'
+     if not named and not identified then readable=false end
+     local own=not sting or playerFilter or (public(a.sourceUnit) and a.sourceUnit=='player')
+     if own and family(identified and a.spellId,named and a.name)==k then
+      -- A readable match confirms presence even without a timer.
+      local expiry=a.expirationTime
+      local timed=public(expiry) and type(expiry)=='number' and expiry>0
+      if not timed or expiry>time then
+       if timed then t[k]=expiry
+       elseif not t[k] then t[k]=time+s[3] end
+       if not sting then
+        t.markPending=nil
+        if public(a.auraInstanceID) then t.markInstance=a.auraInstanceID end
+       end
+       if sting then
+        t.stingPending=nil
+        if public(a.auraInstanceID) then t.stingInstance=a.auraInstanceID end
+        stingStatus=timed and 'active (confirmed)' or 'active (expiration hidden)'
+       end
+       return true,t[k],not timed,public(a.auraInstanceID) and a.auraInstanceID
       end
-      return true,t[k],not timed,public(a.auraInstanceID) and a.auraInstanceID
      end
     end
    end
   end
  end
  -- Do not erase an opening cast before the projectile reaches the target.
- local pending=sting and (t.stingPending or 0)>time
- if complete and not pending and (not InCombatLockdown() or (sting and nonempty)) then
+ local pending=(t[k..'Pending'] or 0)>time
+ -- A partial combat list can contain other debuffs while omitting ours.
+ -- Only a matching removal, expiry or readable out-of-combat scan clears a cast.
+ if complete and not pending and not InCombatLockdown() then
   t[k]=nil
   if sting then t.stingInstance,t.stingPending=nil,nil end
  end
  local active=(t[k] or 0)>time
  if sting then
   if active then stingStatus=pending and 'waiting for impact' or 'active (estimated)'
-  elseif complete and (nonempty or not InCombatLockdown()) then stingStatus='missing'
+  elseif complete and not InCombatLockdown() then stingStatus='missing'
   else stingStatus='unconfirmed (no active timer)' end
  end
  return active,t[k],true
 end
 local function aura(k)
  local cached=work.auras[k]
- if not cached or (cached.refresh and cached.refresh<=now()) then
+ -- Recheck misses on the next ordinary HUD update without starting an idle timer.
+ if not cached or (cached.refresh and cached.refresh<=now()) or (not cached.active and now()-cached.checked>=.5) then
   local active,expiry,estimated,instance=scanTargetAura(k)
   local record=targets[targetKey()]
-  local pending=k=='sting' and record and record.stingPending
-  cached={active=active,expiry=expiry,estimated=estimated,instance=instance}
+  local pending=record and record[k..'Pending'] and work.canScan() and record[k..'Pending']
+  cached={active=active,expiry=expiry,estimated=estimated,instance=instance,checked=now()}
   if active and expiry and expiry>now() then cached.refresh=expiry end
-  if pending and pending>now() then cached.refresh=math.min(pending,cached.refresh or pending) end
+  if pending and pending>now() then cached.refresh=math.min(pending,now()+.25) end
   work.auras[k]=cached
  end
  work.wake(cached.refresh)
@@ -381,10 +427,10 @@ local function portraitRing(parent)
  return ring
 end
 local mainRing=portraitRing(F)
-local function cooldownOverlay(parent)
+local function cooldownOverlay(parent,icon)
  local swipe=CreateFrame('Cooldown',nil,parent,'CooldownFrameTemplate')
- swipes[#swipes+1]={swipe,parent}
- swipe:SetAllPoints(parent)
+ if not icon then swipes[#swipes+1]={swipe,parent} end
+ swipe:SetAllPoints(icon or parent)
  swipe:EnableMouse(false)
  swipe:SetDrawSwipe(true)
  swipe:SetDrawEdge(true)
@@ -424,7 +470,6 @@ local function cooldownOverlay(parent)
  end
  return paint,timer
 end
-local mainSwipe,hint=cooldownOverlay(F)
 local rangeTint=F:CreateTexture(nil,'ARTWORK',nil,1)
 rangeTint:SetAllPoints()
 shapeTexture(F,rangeTint)
@@ -664,25 +709,16 @@ F:SetScript('OnDragStart',function(self)
 end)
 F:SetScript('OnDragStop',stopDragging)
 F:SetScript('OnHide',stopDragging)
-local function show(k,delay,auraOnly,outOfRange)
-
- current=k
- mainSwipe(k,delay)
- local waiting=delay and delay>0
- local id=k and spells[k].id or (not auraOnly and autoID)
- local icon=id and read(C_Spell.GetSpellTexture,id)
+local function showFallback(auraOnly,outOfRange)
+ local icon=not auraOnly and autoID and read(C_Spell.GetSpellTexture,autoID)
  border:SetAlpha(auraOnly and .25 or 1)
- tex:SetTexture(icon or (k and 134400 or nil))
- if outOfRange and icon and not waiting then
+ tex:SetTexture(icon or nil)
+ if outOfRange and icon then
   rangeTint:SetTexture(icon)
   rangeTint:SetDesaturated(true)
   rangeTint:Show()
  else rangeTint:Hide() end
- tex:SetDesaturated(not not waiting)
- local brightness=waiting and .9 or 1
- tex:SetVertexColor(brightness,brightness,brightness)
- label:SetText(not auraOnly and db.labels and (k and spells[k][1] or (id and 'Auto Shot' or 'Wait')) or '')
- work.countdown(hint,delay and delay<math.huge and delay or 0,.1)
+ label:SetText(not auraOnly and db.labels and 'Auto Shot' or '')
  F:Show()
 end
 local function syncMini()
@@ -719,7 +755,7 @@ local function initOrder(spec)
  end
  profile.order=order
 end
--- BM is a fixed pair of reminders. Each tile owns its own text and texture.
+-- Both profiles use the same pair of independently timed tiles.
 local function reminderTile(side)
  local tile=CreateFrame('Frame',nil,F)
  tile:SetPoint(side,F,side,0,0)
@@ -735,8 +771,8 @@ local function reminderTile(side)
  tile:Hide()
  return tile
 end
-local hawkTile=reminderTile('LEFT')
-local aimedTile=reminderTile('RIGHT')
+local leftTile=reminderTile('LEFT')
+local rightTile=reminderTile('RIGHT')
 -- Never reparent, move or fade Blizzard buttons. Restore only a row we hid.
 local hiddenRow,hookedRow,hawkStatus
 local function syncHawks()
@@ -795,8 +831,8 @@ local function layoutTiles(slots)
  layoutRound,layoutSpec=round,db.spec
  layoutSize,layoutSlots=size,slots
  F:SetSize(slots==2 and size*2+4 or size,size)
- hawkTile:SetSize(size,size)
- aimedTile:SetSize(size,size)
+ leftTile:SetSize(size,size)
+ rightTile:SetSize(size,size)
  local inset=round and size*.075 or 0
  local function fit(region,parent)
   region:ClearAllPoints()
@@ -805,19 +841,19 @@ local function layoutTiles(slots)
  end
  fit(tex,F)
  fit(rangeTint,F)
- fit(hawkTile.icon,hawkTile)
- fit(aimedTile.icon,aimedTile)
+ fit(leftTile.icon,leftTile)
+ fit(rightTile.icon,rightTile)
  for _,entry in ipairs(swipes) do fit(entry[1],entry[2]) end
- for _,ring in ipairs({mainRing,hawkTile.ring,aimedTile.ring}) do
+ for _,ring in ipairs({mainRing,leftTile.ring,rightTile.ring}) do
   ring:SetSize(size*1.16,size*1.16)
   ring:ClearAllPoints()
   ring:SetPoint('CENTER',size*.039,-size*.058)
-  ring:SetShown(round and (ring~=mainRing or db.spec~='bm'))
+  ring:SetShown(round and ring~=mainRing)
  end
  local scale=math.max(.7,math.min(1.6,size/58))
 
- hawkTile.timer:SetScale(scale)
- aimedTile.timer:SetScale(scale)
+ leftTile.timer:SetScale(scale)
+ rightTile.timer:SetScale(scale)
  lastWidth=nil
 end
 -- Keep the two most recent successful summons as a fallback when the
@@ -915,46 +951,21 @@ local function paintTile(tile,k,preview)
  tile.name:SetText(db.labels and not preview and (k=='hawk' and 'Hawk' or k=='arcane' and 'Arcane' or 'Aimed') or '')
  tile:Show()
 end
-local function showBM(preview)
- mainSwipe(nil)
- local hawk=enabled('hawk') and spells.hawk.known
- local aimed=enabled('aimed') and spells.aimed.known
- layoutTiles(hawk and aimed and 2 or 1)
- current=nil
+local function showTiles(preview)
+ local order=db.profiles[db.spec].order
+ local first,second=order[1],order[2]
+ local left=enabled(first) and spells[first].known
+ local right=enabled(second) and spells[second].known
+ layoutTiles(left and right and 2 or 1)
+ mainRing:SetShown(db.roundIcons and not (left or right) or false)
  tex:SetTexture(nil)
  rangeTint:Hide()
- hint:SetText('')
  label:SetText('')
  border:SetAlpha(1)
- if hawk then
-  paintTile(hawkTile,'hawk',preview)
-
- else hawkTile:Hide() end
- if aimed then paintTile(aimedTile,'aimed',preview) else aimedTile:Hide() end
- if not hawk and not aimed then return false end
+ if left then paintTile(leftTile,first,preview) else leftTile:Hide() end
+ if right then paintTile(rightTile,second,preview) else rightTile:Hide() end
+ if not left and not right then return false end
  F:Show()
- return true
-end
-local function nextShot(rangePreview)
- local first,delay
- for _,k in ipairs(db.profiles.mm.order) do
-  local remaining=shotDelay(k,rangePreview)
-  if remaining==0 then return k,0 end
-  if remaining and (not delay or remaining<delay-.001) then
-   first,delay=k,remaining
-  end
- end
- return first,delay
-end
-
-local sniperBadge,sniperIcon=cornerBadge('BOTTOMLEFT',.45,.78,1)
-local function updateSniperBadge()
- if db.spec~='mm' or shotDelay('sniper',false)~=0 then
-  sniperBadge:Hide()
-  return false
- end
- sniperIcon:SetTexture(read(C_Spell.GetSpellTexture,spells.sniper.id) or 134400)
- sniperBadge:Show()
  return true
 end
 local trapBadge,trapIcon=cornerBadge('BOTTOMRIGHT',1,.58,.18)
@@ -1025,22 +1036,19 @@ local function previewBadges()
  sample(buffBadge,buffIcon,samples.buffs,'Interface/Icons/Ability_TrueShot')
  sample(badge,badgeIcon,samples.cooldowns,'Interface/Icons/Ability_Hunter_RunningShot')
  sample(trapBadge,trapIcon,samples.traps,'Interface/Icons/Spell_Frost_FreezingBreath')
- sniperIcon:SetTexture(read(C_Spell.GetSpellTexture,spells.sniper.id) or 134400)
- sniperBadge:SetAlpha(db.spec=='mm' and enabled('sniper') and spells.sniper.known and 1 or .5)
- sniperBadge:Show()
  glow(enabled('mark'),enabled('sting'))
 end
 -- The preview and debuff timers share the native Hawk portrait styling.
-local function portraitRow(parent)
+local function portraitRow(parent,single)
  local row=CreateFrame('Frame',nil,parent)
- row:SetSize(68,37)
+ row:SetSize(single and 31 or 68,37)
  row:EnableMouse(false)
  row:Hide()
  row.slots={}
- for i=1,2 do
+ for i=1,single and 1 or 2 do
   local slot=CreateFrame('Frame',nil,row)
   slot:SetSize(31,37)
-  slot:SetPoint('CENTER',row,'CENTER',(i-1.5)*31,0)
+  slot:SetPoint('CENTER',row,'CENTER',single and 0 or (i-1.5)*31,0)
   slot:EnableMouse(false)
   local icon=slot:CreateTexture(nil,'ARTWORK')
   icon:SetSize(22,22)
@@ -1061,7 +1069,7 @@ local function portraitRow(parent)
  end
  return row
 end
-local hawkRow=portraitRow(hawkTile)
+local hawkRow=portraitRow(leftTile)
 for _,slot in ipairs(hawkRow.slots) do
  local swipe=CreateFrame('Cooldown',nil,slot,'CooldownFrameTemplate')
  swipe:SetAllPoints(slot.icon)
@@ -1071,7 +1079,44 @@ for _,slot in ipairs(hawkRow.slots) do
  swipe:SetSwipeColor(0,0,0,.55)
  slot.swipe=swipe
 end
-local debuffs=portraitRow(aimedTile)
+local sniperRow=portraitRow(F,true)
+do
+ local slot=sniperRow.slots[1]
+ slot.paint=cooldownOverlay(slot,slot.icon)
+end
+local function paintSniper(preview)
+ if db.spec~='mm' or not enabled('sniper') or not spells.sniper.known then
+  sniperRow:Hide()
+  return false
+ end
+ local size=F:GetHeight()
+ local scale=math.min(1,math.max(.65,size/60))
+ local gap=math.max(db.labels and 19 or 0,math.ceil(5+6*math.max(1,size/48)))
+ local paired=leftTile:IsShown() and rightTile:IsShown()
+ local offset=not paired and enabled('debuffTimers') and (leftTile:IsShown() or rightTile:IsShown()) and -32*scale or 0
+ sniperRow:SetScale(scale)
+ sniperRow:ClearAllPoints()
+ sniperRow:SetPoint('TOP',F,'BOTTOMLEFT',(size/2+offset)/scale,-gap/scale)
+ local slot=sniperRow.slots[1]
+ local id=spells.sniper.id
+ local delay=preview and 0 or cooldown('sniper')
+ local blocked=not preview and (read(C_Spell.IsSpellInRange,id,'target')==false or read(C_Spell.IsSpellUsable,id)==false)
+ slot.icon:SetTexture(read(C_Spell.GetSpellTexture,id) or 134400)
+ slot.icon:SetDesaturated(blocked or delay>0)
+ slot.paint('sniper',delay)
+ if delay>0 and delay<math.huge then
+  slot.text:SetTextColor(1,1,1)
+  work.countdown(slot.text,delay,1)
+ elseif delay>0 or blocked then
+  slot.text:SetText('')
+ else
+  slot.text:SetTextColor(.45,1,.45)
+  slot.text:SetText('Ready')
+ end
+ sniperRow:Show()
+ return true
+end
+local debuffs=portraitRow(F)
 local function paintDebuff(slot,k,active,expires,estimated)
  if slot.native then slot.native:Hide() end
  if not active then slot:Hide(); return end
@@ -1113,7 +1158,8 @@ local function paintDebuff(slot,k,active,expires,estimated)
  slot:Show()
 end
 local function positionDebuffs()
- if db.spec~='bm' or not enabled('debuffTimers') or not aimedTile:IsShown() then
+ local singleMM=db.spec=='mm' and leftTile:IsShown() and not rightTile:IsShown()
+ if not enabled('debuffTimers') or not (rightTile:IsShown() or singleMM) then
   debuffs:Hide()
   return false
  end
@@ -1121,13 +1167,15 @@ local function positionDebuffs()
  local scale=math.min(1,math.max(.65,size/60))
  local gap=math.max(db.labels and 19 or 0,math.ceil(5+6*math.max(1,size/48)))
  local offset=0
- if enabled('hawkCount') and hawkTile:IsShown() then
+ if db.spec=='mm' and sniperRow:IsShown() then
+  offset=leftTile:IsShown() and rightTile:IsShown() and math.max(0,51*scale-size-4) or 19*scale
+ elseif db.spec=='bm' and enabled('hawkCount') and leftTile:IsShown() then
   offset=math.max(0,62*scale+2-size-4)
  end
  if debuffs.size~=size or debuffs.scaleFactor~=scale or debuffs.gap~=gap or debuffs.offset~=offset then
   debuffs:SetScale(scale)
   debuffs:ClearAllPoints()
-  debuffs:SetPoint('TOP',aimedTile,'BOTTOM',offset/scale,-gap/scale)
+  debuffs:SetPoint('TOP',F,'BOTTOMRIGHT',(offset-size/2)/scale,-gap/scale)
   debuffs.size,debuffs.scaleFactor,debuffs.gap,debuffs.offset=size,scale,gap,offset
  end
  debuffs:Show()
@@ -1146,7 +1194,7 @@ local function targetReminders()
  return mark and not marked,sting and not stung
 end
 local function paintHawks(preview)
- if db.spec~='bm' or not enabled('hawkCount') or not hawkTile:IsVisible() then
+ if db.spec~='bm' or not enabled('hawkCount') or not leftTile:IsVisible() then
   hawkRow:Hide()
   return
  end
@@ -1158,7 +1206,7 @@ local function paintHawks(preview)
  if hawkRow.scale~=scale or hawkRow.gap~=gap then
   hawkRow:SetScale(scale)
   hawkRow:ClearAllPoints()
-  hawkRow:SetPoint('TOP',hawkTile,'BOTTOM',0,-gap/scale)
+  hawkRow:SetPoint('TOP',leftTile,'BOTTOM',0,-gap/scale)
   hawkRow.scale,hawkRow.gap=scale,gap
  end
  local t=now()
@@ -1185,8 +1233,8 @@ local function paintHawks(preview)
  hawkRow:Show()
 end
 local function previewIcon()
- mainSwipe(nil)
- local pair=db.spec=='bm' and showBM(true)
+ local pair=showTiles(true)
+ paintSniper(true)
  if editing then
   previewBadges()
   if positionDebuffs() then
@@ -1195,7 +1243,7 @@ local function previewIcon()
   end
  else
   debuffs:Hide()
-  trapBadge:Hide(); sniperBadge:Hide(); badge:Hide(); buffBadge:Hide()
+  trapBadge:Hide(); sniperRow:Hide(); badge:Hide(); buffBadge:Hide()
   glow(false,false)
  end
  rangeTint:Hide()
@@ -1203,15 +1251,11 @@ local function previewIcon()
  tex:SetDesaturated(false)
  tex:SetVertexColor(1,1,1)
  border:SetAlpha(1)
- hint:SetText('')
  label:SetText(editing and pair and '' or positioning and 'Drag to position' or (InCombatLockdown() and 'Preview' or 'Preview - drag corner to resize'))
  F:Show()
 end
 local function updateDisplay()
  if not db then return end
- if db.spec~='bm' then
-  hawkTile:Hide(); aimedTile:Hide(); layoutTiles(1)
- end
  local combat=InCombatLockdown()
  local edit=editing and not combat
  if edit then grip:Show() else grip:Hide() end
@@ -1227,31 +1271,18 @@ local function updateDisplay()
   return
  end
  scanBuffs()
- local bmActive=db.spec=='bm'
- local hasTiles=bmActive and showBM(false)
+ local hasTiles=showTiles(false)
+ local sniperVisible=paintSniper(false)
  local needsBuff=updateBuffBadge()
  local red,green=targetReminders()
  updateBadge()
- local sniperReady=updateSniperBadge()
  local trapReady=updateTrapBadge()
- if bmActive then
-  local left=hawkTile:IsShown() and hawkTile or aimedTile
-  glow(red,green,hasTiles and left.outOfRange,hasTiles and aimedTile.outOfRange)
-  if not hasTiles then
-   if trapReady or needsBuff or red or green or badge:IsShown() then show(nil,nil,true)
-   else F:Hide() end
-  end
-  return
- end
- local upcoming,delay=nextShot(false)
- if upcoming then glow(red,green,false,nil); show(upcoming,delay); return end
- -- Only preview a blocked shot when no in-range rotation candidate exists.
- upcoming,delay=nextShot(true)
- if upcoming then glow(red,green,true,nil); show(upcoming,delay,false,true); return end
+ local left=leftTile:IsShown() and leftTile or rightTile
+ glow(red,green,hasTiles and left.outOfRange,hasTiles and rightTile.outOfRange)
+ if hasTiles then return end
  local autoBlocked=autoID and read(C_Spell.IsSpellInRange,autoID,'target')==false
- glow(red,green,autoBlocked,nil)
- if enabled('auto') and autoID and (autoBlocked or read(C_Spell.IsSpellUsable,autoID)~=false) then show(nil,nil,false,autoBlocked)
- elseif trapReady or sniperReady or needsBuff or red or green then show(nil,nil,true)
+ if db.spec=='mm' and enabled('auto') and autoID and (autoBlocked or read(C_Spell.IsSpellUsable,autoID)~=false) then showFallback(false,autoBlocked)
+ elseif trapReady or sniperVisible or needsBuff or red or green then showFallback(true)
  else F:Hide() end
 end
 local function update()
@@ -1277,7 +1308,16 @@ function work.queue()
  work.queued=true
  C_Timer.After(0,work.flush)
 end
-F:SetScript('OnEvent',function(self,event,unit,cast,id)
+F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
+ -- Both cast events are registered for the player only. SENT includes a
+ -- target name before the cast GUID. Never count a request as a success.
+ if event=='UNIT_SPELLCAST_SENT' then
+  work.sent=nil
+  if public(id) and id and public(sentID) and sentID then
+   work.sent={guid=id,id=sentID,epoch=epoch}
+  end
+  return
+ end
  if event=='UNIT_HEALTH' and work.dead==(read(UnitIsDeadOrGhost,'target')==true) then return end
  if event=='UNIT_AURA' then
   if public(unit) and unit=='player' then buffsScanned=false
@@ -1313,22 +1353,32 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
   currentGUID=nil
   epoch=epoch+1
  elseif event=='UNIT_AURA' and public(unit) and unit=='target' then
-  removedDebuffs(cast)
- elseif event=='UNIT_SPELLCAST_SUCCEEDED' and public(unit) and unit=='player' and public(id) and id then
+  applyDebuffs(cast)
+ elseif event=='UNIT_SPELLCAST_SUCCEEDED' then
+  local sent=work.sent
+  local matched=sent and public(cast) and cast==sent.guid
+  if matched then work.sent=nil end
+  if not public(id) or not id or id==0 then id=matched and sent.id or nil end
+  if not id then
+   work.lastCast='unidentified'
+   wipe(work.auras)
+   work.queue()
+   return
+  end
   local key=byID[id] or localized[read(C_Spell.GetSpellName,id)]
+  work.lastCast=key or 'other'
   buffCast(key)
   local k=key=='multi' and 'aimed' or key
   local s=spells[k]
   if s then
    if k=='sting' or k=='mark' then
+    if matched and sent.epoch~=epoch then return end
     local key=targetKey()
     targets[key]=targets[key] or {}
     work.auras[k]=nil
     targets[key][k]=now()+s[3]
-    if k=='sting' then
-     targets[key].stingPending=now()+1.5
-     targets[key].stingInstance=nil
-    end
+    targets[key][k..'Pending']=now()+(k=='sting' and 1.5 or .5)
+    targets[key][k..'Instance']=nil
    else
     -- Use the actual cast rank, including Multi-Shot on the Aimed Shot timer.
     local cd=read(C_Spell.GetSpellCooldown,id)
@@ -1364,6 +1414,7 @@ end
 if C_Spell.EnableSpellRangeCheck then F:RegisterEvent('SPELL_RANGE_CHECK_UPDATE') end
 F:RegisterUnitEvent('UNIT_AURA','player','target')
 F:RegisterUnitEvent('UNIT_SPELLCAST_SUCCEEDED','player')
+F:RegisterUnitEvent('UNIT_SPELLCAST_SENT','player')
 F:RegisterUnitEvent('UNIT_FLAGS','target','player')
 F:RegisterUnitEvent('UNIT_FACTION','target','player')
 F:RegisterUnitEvent('UNIT_HEALTH','target')
@@ -1413,7 +1464,7 @@ for i=1,2 do
  up:SetWidth(40); down:SetWidth(60)
  rows[i]={up=up,down=down}
 end
-local resetPriority=button('Reset priority',180,-155,function()
+local resetPriority=button('Reset order',180,-155,function()
  db.profiles[db.spec].order={}
  initOrder(db.spec)
  refresh(); update()
@@ -1437,7 +1488,7 @@ section('Ready Cooldowns',-405)
 section('Display Settings',-495)
 local fixed={sniper=-182,auto=-152,trueshot=-270,aspect=-300,mark=-330,sting=-360}
 local labels={
- sniper='Sniper Shot ready (bottom left)', auto='Auto Shot / wait', hawk='Summon Hawk',
+ sniper='Sniper Shot cooldown', auto='Auto fallback', hawk='Summon Hawk',
  trueshot='Trueshot Aura (top left)', aspect='Aspect of the Hawk (top left)',
  mark="Hunter's Mark |cffff6666(red glow)|r",
  sting='Serpent Sting |cffc2f505(poison glow)|r'
@@ -1454,7 +1505,7 @@ local arcaneSwap=displayOption('Show Arcane Shot with two Hawks',-182,function(s
  update()
 end)
 local timerOption=displayOption('Show Mark and Sting timers',-212,function(self)
- db.profiles.bm.debuffTimers=not not self:GetChecked()
+ db.profiles[db.spec].debuffTimers=not not self:GetChecked()
  update()
 end)
 local hideRowOption=displayOption('Hide Blizzard row',-152,function(self)
@@ -1573,7 +1624,7 @@ end)
 panel:SetScript('OnHide',function(self)
  finishPanelDrag(self)
  hawkRow:Hide()
- for _,frame in ipairs({badge,buffBadge,sniperBadge,trapBadge}) do frame:SetAlpha(1); frame:Hide() end
+ for _,frame in ipairs({badge,buffBadge,sniperRow,trapBadge}) do frame:SetAlpha(1); frame:Hide() end
  editing=false
  stopDragging()
  endPlacement()
@@ -1592,17 +1643,17 @@ refresh=function()
  roundOption:SetChecked(db.roundIcons==true)
  lockOption:SetChecked(db.locked)
  local bmActive=db.spec=='bm'
- mode:SetText(bmActive and 'Fixed Reminders - Beast Mastery' or 'Rotation Priority - Marksmanship')
+ mode:SetText(bmActive and 'Fixed Reminders - Beast Mastery' or 'Marksmanship - left to right')
  checks.auto:ClearAllPoints()
  checks.auto:SetPoint('TOPLEFT',18,bmActive and -182 or -152)
+ timerOption:SetChecked(enabled('debuffTimers')); timerOption:Show()
  if bmActive then
   resetPriority:Hide(); checks.sniper:Hide(); checks.auto:Hide()
   countOption:SetChecked(enabled('hawkCount')); countOption:Show()
   hideRowOption:SetChecked(db.profiles.bm.hideBlizzardRow==true); hideRowOption:Show()
   arcaneSwap:SetChecked(enabled('arcane')); arcaneSwap:Show()
-  timerOption:SetChecked(enabled('debuffTimers')); timerOption:Show()
  else
-  resetPriority:Show(); checks.sniper:Show(); checks.auto:Show(); countOption:Hide(); arcaneSwap:Hide(); timerOption:Hide(); hideRowOption:Hide()
+  resetPriority:Show(); checks.sniper:Show(); checks.auto:Show(); countOption:Hide(); arcaneSwap:Hide(); hideRowOption:Hide()
  end
  targetOption:SetChecked(not db.combat)
  miniOption:SetChecked(db.minimap~=false)
@@ -1670,6 +1721,21 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  end
+ if cmd=='debuffs' then
+  if not UnitExists('target') then print('FNS: no target'); return end
+  print('FNS 1.32.0 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none')
+  -- Report the existing state even if a subsequent UI refresh fails.
+  local record=targets[currentGUID or epoch] or {}
+  for _,key in ipairs({'mark','sting'}) do
+   local expiry=record[key]
+   local cached=work.auras[key]
+   local state=expiry and expiry>now() and 'estimated' or 'not detected'
+   if cached and cached.active and not cached.estimated then state='confirmed' end
+   print(spells[key][1],enabled(key) and 'enabled' or 'disabled',spells[key].known and 'learned' or 'not learned',state,
+    expiry and ('%.1fs'):format(math.max(0,expiry-now())) or '')
+  end
+  return
+ end
  if cmd=='buffs' then
   buffsScanned=false
   scanBuffs()
@@ -1680,7 +1746,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if missing==nil then return 'unknown' end
    return missing and 'missing' or 'active'
   end
-  print('FNS 1.31.0',scanStatus)
+  print('FNS 1.32.0',scanStatus)
   print('Trueshot Aura',status('trueshot',trueshotID,missingTrueshot))
   print('Aspect of the Hawk',status('aspect',aspectID,missingAspect))
   if not enabled('sting') then print('Serpent Sting disabled')
@@ -1691,7 +1757,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  elseif cmd=='why' then
-  print('FNS 1.31.0',db.spec,table.concat(db.profiles[db.spec].order,db.spec=='bm' and ' + ' or ' > '))
+  print('FNS 1.32.0',db.spec,table.concat(db.profiles[db.spec].order,' + '))
   if UnitExists('target') then
    print('Mark',aura('mark') and 'active' or 'missing','Sting',aura('sting') and 'active' or 'missing')
   end
@@ -1705,7 +1771,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   if db.spec=='mm' then
    local delay,reason=shotDelay('sniper',false)
-   print('Sniper Shot (bottom left)',reason or (delay==0 and 'ready' or string.format('%.1fs',delay)))
+   print('Sniper Shot (below left tile)',reason or (delay==0 and 'ready' or string.format('%.1fs',delay)))
   end
   return
  elseif cmd=='move' then moveIcon(); return
@@ -1731,7 +1797,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   if not first or not last then return end
   if order[first]~=arg then order[first],order[last]=order[last],order[first] end
   db.aimedFirst=arg=='aimed'
-  print('FNS MM priority:',table.concat(order,' > '))
+  print('FNS MM tile order:',table.concat(order,' > '))
  elseif cmd=='reset' then clearHawks(); wipe(work.auras); targets={}; ends,durations={},{}; F:ClearAllPoints(); F:SetPoint('CENTER',UIParent,'CENTER',0,-120); db.point=nil
  elseif cmd=='minimap' then db.minimap=db.minimap==false; syncMini()
  elseif cmd=='' or cmd=='settings' then toggleSettings(); return
