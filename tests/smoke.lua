@@ -16,7 +16,8 @@ function noop() end
 function wipe(x) for k in pairs(x) do x[k]=nil end end
 function securecallfunction(fn,...) return fn(...) end
 local outlines={}
-local frames={}
+local frames,buttons,autoSpec={},{}
+local options={}
 function CreateFrame(kind,name,layer,_,level)
  local obj={GetParent=function() return kind end,shown=true,scripts={},SetScript=function(self,key,fn) self.scripts[key]=fn end,
  Show=function(self) self.shown=true end,Hide=function(self) self.shown=false end,
@@ -25,12 +26,21 @@ function CreateFrame(kind,name,layer,_,level)
  CreateTexture=CreateFrame,CreateFrame=CreateFrame,CreateMaskTexture=CreateFrame,CreateFontString=CreateFrame,CreateAnimationGroup=CreateFrame,CreateAnimation=CreateFrame,
  SetCooldownFromDurationObject=function(self,d) native=d end}
  obj.SetTexture=function(self,value) self.texture=value end
- obj.SetText=function(self,value) self.textValue=value end
+ obj.SetText=function(self,value)
+  self.textValue=value
+  if type(kind)=='table' and kind.isOption then options[value]=kind end
+  if value=='Auto-detect specialization' then autoSpec=kind end
+ end
+ obj.SetChecked=function(self,value) self.checked=value end
+ obj.isOption=kind=='CheckButton'
+ obj.SetShown=function(self,value) self.shown=value end
+ obj.GetChecked=function(self) return self.checked end
  obj.SetPoint=function(self,point,relative,anchor) self.point,self.anchor=point,anchor end
  obj.SetSize=function(self,w,h) self.width,self.height=w,h end
  obj.GetWidth=function(self) return self.width or 64 end
  obj.GetHeight=function(self) return self.height or 64 end
  if kind=='Frame' then table.insert(frames,obj) end
+ if kind=='Button' then table.insert(buttons,obj) end
  if kind==ForeverNextShotFrame and layer=='BACKGROUND' and level==-1 then
   table.insert(outlines,obj)
   obj.SetColorTexture=function(self,r,g) self.red=r>g end
@@ -62,13 +72,14 @@ queued=0
 timers={}
 C_Timer={After=function(delay,f) queued=queued+1; pending=f end,
  NewTimer=function(delay,f) local tm={delay=delay,fn=f,Cancel=function(self) self.canceled=true end}; table.insert(timers,tm);return tm end}
-ForeverNextShotDB={minimapAngle=math.pi/2,minimap=false}
+ForeverNextShotDB={profiles={mm={order={'aimed','arcane'},auto=true}},minimapAngle=math.pi/2,minimap=false}
 
 loadAddon()
 
 local f=ForeverNextShotFrame
 local function event(...) f.scripts.OnEvent(f,...) end
 event('PLAYER_LOGIN')
+assert(ForeverNextShotDB.specMode=='auto' and ForeverNextShotDB.spec=='mm')
 event('SPELL_UPDATE_COOLDOWN')
 assert(queued==1)
 pending()
@@ -232,13 +243,87 @@ t=t+1.1; timers[#timers].fn()
 assert(slot.text.textValue=='14')
 t=finish; event('SPELL_UPDATE_COOLDOWN'); pending()
 assert(slot.text.textValue=='Ready')
-SlashCmdList.FOREVERNEXTSHOT('priority aimed')
-assert(left.icon.texture==20904 and right.icon.texture==14287)
+assert(not ForeverNextShotDB.profiles.mm.order and not ForeverNextShotDB.profiles.mm.auto)
 SlashCmdList.FOREVERNEXTSHOT('toggle arcane')
-assert(left.shown and not right.shown and f.width==64 and sniper.shown)
+assert(not left.shown and right.shown and f.width==64 and sniper.shown)
 SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
 assert(not sniper.shown)
 SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
 SlashCmdList.FOREVERNEXTSHOT('bm')
 assert(not sniper.shown and left.icon.texture==1293526 and right.icon.texture==20904)
+-- Preview the MM profile on a hunter who has not learned Sniper or Aimed.
+C_SpellBook.IsSpellKnown=function(id) return id==14287 or id==1293526 end
+event('SPELLS_CHANGED'); pending()
+SlashCmdList.FOREVERNEXTSHOT('mm')
+SlashCmdList.FOREVERNEXTSHOT('toggle arcane')
+assert(not sniper.shown and left.shown and not right.shown)
+local panel=ForeverNextShotSettings
+panel.scripts.OnShow(panel)
+assert(left.shown and right.shown and sniper.shown)
+assert(slot.icon.texture==1310786 and slot.text.textValue=='8')
+SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
+assert(not sniper.shown)
+SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
+assert(sniper.shown)
+panel.scripts.OnHide(panel)
+assert(not sniper.shown and left.shown and not right.shown)
+local db=ForeverNextShotDB
+local function click(label)
+ for _,button in ipairs(buttons) do
+  if button.textValue==label then button.scripts.OnClick(button); return end
+ end
+ error('Missing button '..label)
+end
+local hawk,snipe=true,false
+C_SpellBook.IsSpellKnown=function(id)
+ return id==14287 or id==20904 or (id==1293241 and hawk) or (id==1310785 and snipe)
+end
+event('SPELLS_CHANGED'); pending()
+assert(db.spec=='mm' and db.specMode=='mm','manual override lost')
+local function setAuto(value)
+ autoSpec:SetChecked(value)
+ autoSpec.scripts.OnClick(autoSpec)
+ assert(autoSpec:GetChecked()==value)
+end
+panel.scripts.OnShow(panel)
+setAuto(true)
+assert(db.specMode=='auto' and db.spec=='bm' and left.icon.texture==1293241)
+click('Marksmanship')
+assert(sniper.shown and db.spec=='bm' and db.specMode=='auto')
+panel.scripts.OnHide(panel)
+assert(not sniper.shown and left.icon.texture==1293241)
+snipe=true
+event('PLAYER_TALENT_UPDATE'); pending()
+assert(db.spec=='bm','both known should retain previous profile')
+hawk=false
+event('PLAYER_TALENT_UPDATE'); pending()
+assert(db.spec=='mm' and sniper.shown)
+snipe=false
+event('SPELLS_CHANGED'); pending()
+assert(db.spec=='mm','neither known should retain previous profile')
+function InCombatLockdown() return true end
+hawk=true
+event('PLAYER_TALENT_UPDATE'); pending()
+assert(db.spec=='mm')
+function InCombatLockdown() return false end
+event('PLAYER_REGEN_ENABLED'); pending()
+assert(db.spec=='bm')
+panel.scripts.OnShow(panel)
+setAuto(false)
+click('Marksmanship')
+assert(db.specMode=='mm' and db.spec=='mm')
+assert(options['Arcane Shot'].shown and options['Sniper Shot cooldown'].shown)
+assert(not options['Summon Hawk'].shown and not options['Auto fallback'])
+assert(options['Aimed Shot'].shown and options['Show Mark and Sting timers'].shown)
+for _,b in ipairs(buttons) do
+ assert(b.textValue~='Up' and b.textValue~='Down' and b.textValue~='Reset order')
+end
+click('Beast Mastery')
+assert(db.specMode=='bm' and db.spec=='bm')
+assert(options['Summon Hawk'].shown and options['Hawk timers'].shown)
+assert(not options['Arcane Shot'].shown and not options['Sniper Shot cooldown'].shown)
+assert(options['Aimed Shot'].shown and options['Show Mark and Sting timers'].shown)
+setAuto(true)
+assert(db.specMode=='auto' and db.spec=='bm')
+panel.scripts.OnHide(panel)
 print('Forever Next Shot smoke tests passed')

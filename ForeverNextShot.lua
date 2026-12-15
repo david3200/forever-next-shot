@@ -65,7 +65,7 @@ local registry={
  multi={2643,14288,14289,14290,25294},
  sniper={1310785,1310786}, -- Other ranks resolve through the client's localized name.
  hawk={1293241,1293525,1293526,1293527},
- auto={75}, rapid={3045}, wrath={19574},
+ rapid={3045}, wrath={19574},
  trueshot={19506,20905,20906},
  aspect={13165,14318,14319,14320,14321,14322,25296},
  otherAspect={13163,5118,13159,20043,20190,13161},
@@ -76,7 +76,7 @@ local localized={}
 local function family(id,name)
  return (id and byID[id]) or (name and localized[name])
 end
-local trueshotID,aspectID,autoID
+local trueshotID,aspectID
 local buffsScanned,missingTrueshot,missingAspect
 local scanStatus='not scanned'
 local buffTextures={}
@@ -138,6 +138,18 @@ local function buffCast(key)
  buffsScanned=false
 end
 local burstIDs={}
+-- db.spec is the live profile. Previewing a tab never changes saved mode.
+function work.profile()
+ return work.preview or db.spec
+end
+function work.selectProfile()
+ if db.specMode=='mm' or db.specMode=='bm' then
+  db.spec=db.specMode
+ elseif spells.hawk.known~=spells.sniper.known then
+  db.spec=spells.hawk.known and 'bm' or 'mm'
+ end
+ -- Both or neither learned: retain the last live profile.
+end
 local pendingResolve=false
 local traps={}
 local function resolve()
@@ -190,7 +202,6 @@ local function resolve()
  wipe(work.auras)
  if C_Spell.EnableSpellRangeCheck then
   local wanted={}
-  if selected.auto then wanted[selected.auto]=true end
   for _,key in ipairs({'arcane','aimed','sniper','hawk'}) do
    if selected[key] then wanted[selected[key]]=true end
   end
@@ -202,8 +213,9 @@ local function resolve()
  for _,key in ipairs({'freezing','frost','explosive','immolation'}) do
   if selected[key] then traps[#traps+1]=selected[key] end
  end
+ work.selectProfile()
  burstIDs.rapid,burstIDs.wrath=selected.rapid,selected.wrath
- trueshotID,aspectID,autoID=selected.trueshot,selected.aspect,selected.auto
+ trueshotID,aspectID=selected.trueshot,selected.aspect
  buffsScanned=false
  missingTrueshot,missingAspect=nil,nil
  for _,id in pairs({trueshotID,aspectID}) do
@@ -246,7 +258,7 @@ local function cooldown(k)
  swipeStarts[k],swipeLengths[k]=finish-length,length
  return math.max(0,finish-now())
 end
-local function enabled(k) return db.profiles[db.spec][k]~=false end
+local function enabled(k) return db.profiles[work.profile()][k]~=false end
 local function shotDelay(k,rangePreview)
  local s=spells[k]
  if not enabled(k) then return nil,'disabled' end
@@ -470,12 +482,6 @@ local function cooldownOverlay(parent,icon)
  end
  return paint,timer
 end
-local rangeTint=F:CreateTexture(nil,'ARTWORK',nil,1)
-rangeTint:SetAllPoints()
-shapeTexture(F,rangeTint)
-rangeTint:SetTexCoord(.07,.93,.07,.93)
-rangeTint:SetAlpha(.55)
-rangeTint:Hide()
 local function cornerBadge(anchor,r,g,b)
  local frame=CreateFrame('Frame',nil,F)
  local right=anchor=='TOPRIGHT' or anchor=='BOTTOMRIGHT'
@@ -709,18 +715,6 @@ F:SetScript('OnDragStart',function(self)
 end)
 F:SetScript('OnDragStop',stopDragging)
 F:SetScript('OnHide',stopDragging)
-local function showFallback(auraOnly,outOfRange)
- local icon=not auraOnly and autoID and read(C_Spell.GetSpellTexture,autoID)
- border:SetAlpha(auraOnly and .25 or 1)
- tex:SetTexture(icon or nil)
- if outOfRange and icon then
-  rangeTint:SetTexture(icon)
-  rangeTint:SetDesaturated(true)
-  rangeTint:Show()
- else rangeTint:Hide() end
- label:SetText(not auraOnly and db.labels and 'Auto Shot' or '')
- F:Show()
-end
 local function syncMini()
  local name='ForeverNextShot'
  local icon=LibStub('LibDBIcon-1.0')
@@ -738,23 +732,7 @@ local function syncMini()
  db.icon.hide=db.minimap==false
  if db.icon.hide then icon:Hide(name) else icon:Show(name) end
 end
-local defaults={mm={'arcane','aimed'},bm={'hawk','aimed'}}
-local function initOrder(spec)
- local profile=db.profiles[spec]
- local order,allowed={},{}
- for _,k in ipairs(defaults[spec]) do allowed[k]=true end
- profile.recommendSting=nil
- local saved=spec=='mm' and profile.order
- if type(saved)~='table' then
-  saved=spec=='mm' and db.aimedFirst and {'aimed','arcane'} or {}
- end
- for _,list in ipairs({saved,defaults[spec]}) do
-  for _,k in ipairs(list) do
-   if allowed[k] then order[#order+1]=k; allowed[k]=nil end
-  end
- end
- profile.order=order
-end
+local tiles={mm={'arcane','aimed'},bm={'hawk','aimed'}}
 -- Both profiles use the same pair of independently timed tiles.
 local function reminderTile(side)
  local tile=CreateFrame('Frame',nil,F)
@@ -776,7 +754,7 @@ local rightTile=reminderTile('RIGHT')
 -- Never reparent, move or fade Blizzard buttons. Restore only a row we hid.
 local hiddenRow,hookedRow,hawkStatus
 local function syncHawks()
- local want=db.spec=='bm' and enabled('hawk') and enabled('hawkCount')
+ local want=db.spec=='bm' and db.profiles.bm.hawk~=false and db.profiles.bm.hawkCount~=false
             and db.profiles.bm.hideBlizzardRow==true
  if not want and not hiddenRow then hawkStatus='unchanged'; return end
  if InCombatLockdown() then hawkStatus='deferred until combat ends'; return end
@@ -826,9 +804,9 @@ local layoutSize,layoutSlots,layoutRound,layoutSpec
 local function layoutTiles(slots)
  local size=db.size or 64
  local round=db.roundIcons==true
- if layoutSize==size and layoutSlots==slots and layoutRound==round and layoutSpec==db.spec then return end
+ if layoutSize==size and layoutSlots==slots and layoutRound==round and layoutSpec==work.profile() then return end
  applyShape(round)
- layoutRound,layoutSpec=round,db.spec
+ layoutRound,layoutSpec=round,work.profile()
  layoutSize,layoutSlots=size,slots
  F:SetSize(slots==2 and size*2+4 or size,size)
  leftTile:SetSize(size,size)
@@ -840,7 +818,6 @@ local function layoutTiles(slots)
   region:SetPoint('BOTTOMRIGHT',parent,'BOTTOMRIGHT',-inset,inset)
  end
  fit(tex,F)
- fit(rangeTint,F)
  fit(leftTile.icon,leftTile)
  fit(rightTile.icon,rightTile)
  for _,entry in ipairs(swipes) do fit(entry[1],entry[2]) end
@@ -952,14 +929,13 @@ local function paintTile(tile,k,preview)
  tile:Show()
 end
 local function showTiles(preview)
- local order=db.profiles[db.spec].order
+ local order=tiles[work.profile()]
  local first,second=order[1],order[2]
- local left=enabled(first) and spells[first].known
- local right=enabled(second) and spells[second].known
+ local left=enabled(first) and (preview or spells[first].known)
+ local right=enabled(second) and (preview or spells[second].known)
  layoutTiles(left and right and 2 or 1)
  mainRing:SetShown(db.roundIcons and not (left or right) or false)
  tex:SetTexture(nil)
- rangeTint:Hide()
  label:SetText('')
  border:SetAlpha(1)
  if left then paintTile(leftTile,first,preview) else leftTile:Hide() end
@@ -1085,7 +1061,7 @@ do
  slot.paint=cooldownOverlay(slot,slot.icon)
 end
 local function paintSniper(preview)
- if db.spec~='mm' or not enabled('sniper') or not spells.sniper.known then
+ if work.profile()~='mm' or not enabled('sniper') or (not preview and not spells.sniper.known) then
   sniperRow:Hide()
   return false
  end
@@ -1104,7 +1080,10 @@ local function paintSniper(preview)
  slot.icon:SetTexture(read(C_Spell.GetSpellTexture,id) or 134400)
  slot.icon:SetDesaturated(blocked or delay>0)
  slot.paint('sniper',delay)
- if delay>0 and delay<math.huge then
+ if preview then
+  slot.text:SetTextColor(1,1,1)
+  slot.text:SetText('8')
+ elseif delay>0 and delay<math.huge then
   slot.text:SetTextColor(1,1,1)
   work.countdown(slot.text,delay,1)
  elseif delay>0 or blocked then
@@ -1158,7 +1137,7 @@ local function paintDebuff(slot,k,active,expires,estimated)
  slot:Show()
 end
 local function positionDebuffs()
- local singleMM=db.spec=='mm' and leftTile:IsShown() and not rightTile:IsShown()
+ local singleMM=work.profile()=='mm' and leftTile:IsShown() and not rightTile:IsShown()
  if not enabled('debuffTimers') or not (rightTile:IsShown() or singleMM) then
   debuffs:Hide()
   return false
@@ -1167,9 +1146,9 @@ local function positionDebuffs()
  local scale=math.min(1,math.max(.65,size/60))
  local gap=math.max(db.labels and 19 or 0,math.ceil(5+6*math.max(1,size/48)))
  local offset=0
- if db.spec=='mm' and sniperRow:IsShown() then
+ if work.profile()=='mm' and sniperRow:IsShown() then
   offset=leftTile:IsShown() and rightTile:IsShown() and math.max(0,51*scale-size-4) or 19*scale
- elseif db.spec=='bm' and enabled('hawkCount') and leftTile:IsShown() then
+ elseif work.profile()=='bm' and enabled('hawkCount') and leftTile:IsShown() then
   offset=math.max(0,62*scale+2-size-4)
  end
  if debuffs.size~=size or debuffs.scaleFactor~=scale or debuffs.gap~=gap or debuffs.offset~=offset then
@@ -1194,7 +1173,7 @@ local function targetReminders()
  return mark and not marked,sting and not stung
 end
 local function paintHawks(preview)
- if db.spec~='bm' or not enabled('hawkCount') or not leftTile:IsVisible() then
+ if work.profile()~='bm' or not enabled('hawkCount') or not leftTile:IsVisible() then
   hawkRow:Hide()
   return
  end
@@ -1246,7 +1225,6 @@ local function previewIcon()
   trapBadge:Hide(); sniperRow:Hide(); badge:Hide(); buffBadge:Hide()
   glow(false,false)
  end
- rangeTint:Hide()
  if not pair then tex:SetTexture(read(C_Spell.GetSpellTexture,spells.arcane.id) or 134400) end
  tex:SetDesaturated(false)
  tex:SetVertexColor(1,1,1)
@@ -1280,9 +1258,9 @@ local function updateDisplay()
  local left=leftTile:IsShown() and leftTile or rightTile
  glow(red,green,hasTiles and left.outOfRange,hasTiles and rightTile.outOfRange)
  if hasTiles then return end
- local autoBlocked=autoID and read(C_Spell.IsSpellInRange,autoID,'target')==false
- if db.spec=='mm' and enabled('auto') and autoID and (autoBlocked or read(C_Spell.IsSpellUsable,autoID)~=false) then showFallback(false,autoBlocked)
- elseif trapReady or sniperVisible or needsBuff or red or green then showFallback(true)
+ if trapReady or sniperVisible or needsBuff or red or green then
+  border:SetAlpha(.25)
+  F:Show()
  else F:Hide() end
 end
 local function update()
@@ -1300,7 +1278,11 @@ local function update()
 end
 function work.flush()
  work.queued=nil
- if pendingResolve and not InCombatLockdown() then pendingResolve=false; resolve() end
+ if pendingResolve and not InCombatLockdown() then
+  pendingResolve=false
+  resolve()
+  if editing then buildSamples(); work.refreshSettings() end
+ end
  update()
 end
 function work.queue()
@@ -1331,8 +1313,14 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   wipe(work.auras)
  end
  if event=='PLAYER_LOGIN' then
-  ForeverNextShotDB=ForeverNextShotDB or {}; db=ForeverNextShotDB; db.display=nil; db.lookahead=nil; db.spec=db.spec or 'mm'; db.profiles=db.profiles or {mm={mark=db.mark~=false},bm={}}; db.profiles.mm=db.profiles.mm or {}; db.profiles.bm=db.profiles.bm or {};  if db.locked==nil then db.locked=false end; if db.mark==nil then db.mark=true end; if db.labels==nil then db.labels=false end; if db.combat==nil then db.combat=false end; self:SetSize(db.size or 64,db.size or 64); if db.point then self:ClearAllPoints(); self:SetPoint(db.point[1],UIParent,db.point[2],db.point[3],db.point[4]) end; setLocked(db.locked); resolve()
-  initOrder('mm'); initOrder('bm')
+  ForeverNextShotDB=ForeverNextShotDB or {}; db=ForeverNextShotDB; db.display=nil; db.lookahead=nil; db.spec=db.spec=='bm' and 'bm' or 'mm'
+  if db.specMode~='mm' and db.specMode~='bm' then db.specMode='auto' end
+  work.selectProfile()
+  db.profiles=db.profiles or {mm={mark=db.mark~=false},bm={}}; db.profiles.mm=db.profiles.mm or {}; db.profiles.bm=db.profiles.bm or {};  if db.locked==nil then db.locked=false end; if db.mark==nil then db.mark=true end; if db.labels==nil then db.labels=false end; if db.combat==nil then db.combat=false end; self:SetSize(db.size or 64,db.size or 64); if db.point then self:ClearAllPoints(); self:SetPoint(db.point[1],UIParent,db.point[2],db.point[3],db.point[4]) end; setLocked(db.locked); resolve()
+  db.aimedFirst=nil
+  for _,profile in ipairs({db.profiles.mm,db.profiles.bm}) do
+   profile.order,profile.auto,profile.recommendSting=nil,nil,nil
+  end
   syncMini()
  elseif not db then return
  elseif event=='SPELLS_CHANGED' or event=='PLAYER_TALENT_UPDATE' then
@@ -1445,30 +1433,26 @@ local checks={}; local refresh
 local function button(text,x,y,fn)
  local b=CreateFrame('Button',nil,panel,'UIPanelButtonTemplate'); b:SetSize(130,26); b:SetPoint('TOPLEFT',x,y); b:SetText(text); b:SetScript('OnClick',fn); return b
 end
-local mm=button('Marksmanship',18,-38,function() db.spec='mm'; refresh(); update() end)
-local bm=button('Beast Mastery',180,-38,function() db.spec='bm'; refresh(); update() end)
-local mode=panel:CreateFontString(nil,'OVERLAY','GameFontNormal'); mode:SetPoint('TOPLEFT',20,-75)
-local rows={}
-local function move(i,delta)
- local order=db.profiles[db.spec].order
- local j=i+delta
- if not order[j] then return end
- order[i],order[j]=order[j],order[i]
- refresh(); update()
+function work.setMode(choice)
+ db.specMode=choice
+ work.selectProfile()
+ work.preview=nil
+ if editing then refresh() end
+ update()
 end
-for i=1,2 do
- local index=i
- local y=-96-(i-1)*30
- local up=button('Up',210,y,function() move(index,-1) end)
- local down=button('Down',250,y,function() move(index,1) end)
- up:SetWidth(40); down:SetWidth(60)
- rows[i]={up=up,down=down}
+local function chooseProfile(choice)
+ if db.specMode=='auto' then
+  work.preview=choice
+  refresh()
+  update()
+ else
+  work.setMode(choice)
+ end
 end
-local resetPriority=button('Reset order',180,-155,function()
- db.profiles[db.spec].order={}
- initOrder(db.spec)
- refresh(); update()
-end)
+button('Marksmanship',18,-36,function() chooseProfile('mm') end)
+button('Beast Mastery',180,-36,function() chooseProfile('bm') end)
+local mode=panel:CreateFontString(nil,'OVERLAY','GameFontNormalSmall')
+mode:SetPoint('RIGHT',panel,'TOPRIGHT',-18,-78)
 local function displayOption(text,y,click)
  local c=CreateFrame('CheckButton',nil,panel,'UICheckButtonTemplate')
  c:SetPoint('TOPLEFT',18,y)
@@ -1478,6 +1462,14 @@ local function displayOption(text,y,click)
  c:SetScript('OnClick',click)
  return c
 end
+work.autoSpec=displayOption('Auto-detect specialization',-63,function(self)
+ work.setMode(self:GetChecked() and 'auto' or work.profile())
+end)
+function work.refreshMode()
+ work.autoSpec:SetChecked(db.specMode=='auto')
+ local live=db.spec:upper()
+ mode:SetText(work.profile()==db.spec and 'Live '..live or live..' / View '..work.profile():upper())
+end
 local function section(title,y)
  local t=panel:CreateFontString(nil,'OVERLAY','GameFontNormal')
  t:SetPoint('TOPLEFT',20,y)
@@ -1486,42 +1478,42 @@ end
 section('Aura Reminders',-253)
 section('Ready Cooldowns',-405)
 section('Display Settings',-495)
-local fixed={sniper=-182,auto=-152,trueshot=-270,aspect=-300,mark=-330,sting=-360}
+local fixed={arcane=-92,hawk=-92,aimed=-122,sniper=-182,trueshot=-270,aspect=-300,mark=-330,sting=-360}
 local labels={
- sniper='Sniper Shot cooldown', auto='Auto fallback', hawk='Summon Hawk',
+ sniper='Sniper Shot cooldown', hawk='Summon Hawk',
  trueshot='Trueshot Aura (top left)', aspect='Aspect of the Hawk (top left)',
  mark="Hunter's Mark |cffff6666(red glow)|r",
  sting='Serpent Sting |cffc2f505(poison glow)|r'
 }
-for _,k in ipairs({'arcane','aimed','sniper','hawk','auto','trueshot','aspect','mark','sting'}) do
+for _,k in ipairs({'arcane','aimed','sniper','hawk','trueshot','aspect','mark','sting'}) do
  local key=k
- checks[k]=displayOption(labels[k] or spells[k][1],fixed[k] or -92,function(self)
-  db.profiles[db.spec][key]=not not self:GetChecked()
+ checks[k]=displayOption(labels[k] or spells[k][1],fixed[k],function(self)
+  db.profiles[work.profile()][key]=not not self:GetChecked()
   update()
  end)
 end
-local arcaneSwap=displayOption('Show Arcane Shot with two Hawks',-182,function(self)
+local arcaneSwap=displayOption('Show Arcane Shot with two Hawks',-212,function(self)
  db.profiles.bm.arcane=not not self:GetChecked()
  update()
 end)
-local timerOption=displayOption('Show Mark and Sting timers',-212,function(self)
- db.profiles[db.spec].debuffTimers=not not self:GetChecked()
+local timerOption=displayOption('Show Mark and Sting timers',-152,function(self)
+ db.profiles[work.profile()].debuffTimers=not not self:GetChecked()
  update()
 end)
-local hideRowOption=displayOption('Hide Blizzard row',-152,function(self)
+local hideRowOption=displayOption('Hide Blizzard row',-182,function(self)
  db.profiles.bm.hideBlizzardRow=not not self:GetChecked()
  update()
 end)
 hideRowOption:ClearAllPoints()
-hideRowOption:SetPoint('TOPLEFT',163,-152)
-local countOption=displayOption('Hawk timers',-152,function(self)
+hideRowOption:SetPoint('TOPLEFT',163,-182)
+local countOption=displayOption('Hawk timers',-182,function(self)
  db.profiles.bm.hawkCount=not not self:GetChecked()
  update()
 end)
 local cooldownChecks={}
 local function cooldownOption(key,text,x,y)
  local c=displayOption(text,y,function(self)
-  db.profiles[db.spec][key]=not not self:GetChecked()
+  db.profiles[work.profile()][key]=not not self:GetChecked()
   update()
  end)
  c:ClearAllPoints()
@@ -1626,6 +1618,7 @@ panel:SetScript('OnHide',function(self)
  hawkRow:Hide()
  for _,frame in ipairs({badge,buffBadge,sniperRow,trapBadge}) do frame:SetAlpha(1); frame:Hide() end
  editing=false
+ work.preview=nil
  stopDragging()
  endPlacement()
  finishResize()
@@ -1642,38 +1635,27 @@ refresh=function()
  for key,c in pairs(cooldownChecks) do c:SetChecked(enabled(key)) end
  roundOption:SetChecked(db.roundIcons==true)
  lockOption:SetChecked(db.locked)
- local bmActive=db.spec=='bm'
- mode:SetText(bmActive and 'Fixed Reminders - Beast Mastery' or 'Marksmanship - left to right')
- checks.auto:ClearAllPoints()
- checks.auto:SetPoint('TOPLEFT',18,bmActive and -182 or -152)
- timerOption:SetChecked(enabled('debuffTimers')); timerOption:Show()
+ local bmActive=work.profile()=='bm'
+ work.refreshMode()
+ timerOption:SetChecked(enabled('debuffTimers'))
+ checks.arcane:SetShown(not bmActive)
+ checks.sniper:SetShown(not bmActive)
+ checks.hawk:SetShown(bmActive)
+ countOption:SetShown(bmActive)
+ hideRowOption:SetShown(bmActive)
+ arcaneSwap:SetShown(bmActive)
  if bmActive then
-  resetPriority:Hide(); checks.sniper:Hide(); checks.auto:Hide()
-  countOption:SetChecked(enabled('hawkCount')); countOption:Show()
-  hideRowOption:SetChecked(db.profiles.bm.hideBlizzardRow==true); hideRowOption:Show()
-  arcaneSwap:SetChecked(enabled('arcane')); arcaneSwap:Show()
- else
-  resetPriority:Show(); checks.sniper:Show(); checks.auto:Show(); countOption:Hide(); arcaneSwap:Hide(); hideRowOption:Hide()
+  countOption:SetChecked(enabled('hawkCount'))
+  hideRowOption:SetChecked(db.profiles.bm.hideBlizzardRow==true)
+  arcaneSwap:SetChecked(enabled('arcane'))
  end
  targetOption:SetChecked(not db.combat)
  miniOption:SetChecked(db.minimap~=false)
  for k,c in pairs(checks) do
   c:SetChecked(enabled(k))
-  if not fixed[k] then c:Hide() end
- end
- local order=db.profiles[db.spec].order
- for i,row in ipairs(rows) do
-  local k=order[i]
-  if k then
-   local c=checks[k]
-   c:ClearAllPoints(); c:SetPoint('TOPLEFT',18,-92-(i-1)*30); c:Show()
-  end
-  for delta,b in pairs({[-1]=row.up,[1]=row.down}) do
-   local other=order[i+delta]
-   if k and other and not bmActive then b:Show() else b:Hide() end
-  end
  end
 end
+work.refreshSettings=refresh
 local function toggleSettings()
  if panel:IsShown() then panel:Hide() else refresh(); panel:Show() end
 end
@@ -1695,7 +1677,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    local detail=timing(cd.startTime,cd.duration,cd.isEnabled)
    return state and state~=detail and (state..' ('..detail..')') or detail
   end
-  print('FNS',db.spec,'combat',InCombatLockdown(),'display',F:IsShown(),'badge',badge:IsShown(),'attackable target',read(UnitCanAttack,'player','target')==true)
+  print('FNS',work.profile(),'combat',InCombatLockdown(),'display',F:IsShown(),'badge',badge:IsShown(),'attackable target',read(UnitCanAttack,'player','target')==true)
   for key,name in pairs({wrath='Bestial Wrath',rapid='Rapid Fire'}) do
    local id=burstIDs[key]
    local cd=id and read(C_Spell.GetSpellCooldown,id)
@@ -1723,7 +1705,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
  end
  if cmd=='debuffs' then
   if not UnitExists('target') then print('FNS: no target'); return end
-  print('FNS 1.32.0 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none')
+  print('FNS 1.33.2 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none')
   -- Report the existing state even if a subsequent UI refresh fails.
   local record=targets[currentGUID or epoch] or {}
   for _,key in ipairs({'mark','sting'}) do
@@ -1746,7 +1728,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if missing==nil then return 'unknown' end
    return missing and 'missing' or 'active'
   end
-  print('FNS 1.32.0',scanStatus)
+  print('FNS 1.33.2',scanStatus)
   print('Trueshot Aura',status('trueshot',trueshotID,missingTrueshot))
   print('Aspect of the Hawk',status('aspect',aspectID,missingAspect))
   if not enabled('sting') then print('Serpent Sting disabled')
@@ -1757,11 +1739,11 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  elseif cmd=='why' then
-  print('FNS 1.32.0',db.spec,table.concat(db.profiles[db.spec].order,' + '))
+  print('FNS 1.33.2',work.profile(),table.concat(tiles[work.profile()],' + '))
   if UnitExists('target') then
    print('Mark',aura('mark') and 'active' or 'missing','Sting',aura('sting') and 'active' or 'missing')
   end
-  if db.spec=='bm' then
+  if work.profile()=='bm' then
    print('Summon Hawk',spells.hawk.known and spells.hawk.id or 'not learned')
    nextScan=0
    local n=activeHawks()
@@ -1769,7 +1751,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if hawkNext then print('Arcane used, waiting for next Summon Hawk') end
    print('Blizzard summon row',hawkStatus)
   end
-  if db.spec=='mm' then
+  if work.profile()=='mm' then
    local delay,reason=shotDelay('sniper',false)
    print('Sniper Shot (below left tile)',reason or (delay==0 and 'ready' or string.format('%.1fs',delay)))
   end
@@ -1780,28 +1762,14 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   if not F:IsShown() and not InCombatLockdown() then moveIcon(); return end
  elseif cmd=='lock' then setLocked(true)
  elseif cmd=='size' then resizeIcon(tonumber(arg) or 64)
- elseif cmd=='mm' or cmd=='bm' then db.spec=cmd
- elseif cmd=='toggle' or cmd=='trueshot' or spells[cmd] or cmd=='auto' or cmd=='ss' or cmd=='hm' then local k=cmd=='toggle' and arg or cmd; if k=='ss' then k='sting' elseif k=='hm' then k='mark' end; if spells[k] or k=='trueshot' or k=='aspect' or k=='traps' or k=='auto' then db.profiles[db.spec][k]=not enabled(k); print('FNS '..k..':',enabled(k)) end
+ elseif cmd=='mm' or cmd=='bm' then work.setMode(cmd); return
+ elseif cmd=='toggle' or cmd=='trueshot' or spells[cmd] or cmd=='ss' or cmd=='hm' then local k=cmd=='toggle' and arg or cmd; if k=='ss' then k='sting' elseif k=='hm' then k='mark' end; if spells[k] or k=='trueshot' or k=='aspect' or k=='traps' then db.profiles[work.profile()][k]=not enabled(k); print('FNS '..k..':',enabled(k)) end
  elseif cmd=='labels' then db.labels=not db.labels
  elseif cmd=='combat' then db.combat=not db.combat
- elseif cmd=='priority' then
-  if arg~='aimed' and arg~='arcane' then print('/fns priority aimed | arcane'); return end
-  initOrder('mm')
-  local order=db.profiles.mm.order
-  local first,last
-  for i,k in ipairs(order) do
-   if k=='aimed' or k=='arcane' then
-    if first then last=i else first=i end
-   end
-  end
-  if not first or not last then return end
-  if order[first]~=arg then order[first],order[last]=order[last],order[first] end
-  db.aimedFirst=arg=='aimed'
-  print('FNS MM tile order:',table.concat(order,' > '))
  elseif cmd=='reset' then clearHawks(); wipe(work.auras); targets={}; ends,durations={},{}; F:ClearAllPoints(); F:SetPoint('CENTER',UIParent,'CENTER',0,-120); db.point=nil
  elseif cmd=='minimap' then db.minimap=db.minimap==false; syncMini()
  elseif cmd=='' or cmd=='settings' then toggleSettings(); return
- else print('/fns | buffs | why | mm | bm | toggle <spell> | move | unlock | lock | size | labels | combat | minimap | priority | reset') end
+ else print('/fns | buffs | why | mm | bm | toggle <spell> | move | unlock | lock | size | labels | combat | minimap | reset') end
  if panel:IsShown() then refresh() end
  update()
 end
