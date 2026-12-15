@@ -1,6 +1,6 @@
 ## Interface: 16001
 ## Title: Forever Next Shot
-## Version: 1.29.0
+## Version: 1.30.0
 ## Notes: Marksmanship shot priority and Beast Mastery reminders
 ## SavedVariables: ForeverNextShotDB
 ForeverNextShot.lua

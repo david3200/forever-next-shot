@@ -1,7 +1,9 @@
 if select(2,UnitClass('player'))~='HUNTER' then return end
 local F=CreateFrame('Frame','ForeverNextShotFrame',UIParent)
 local spells={mark={'Hunter\'s Mark',14325,120},sting={'Serpent Sting',25295,15},arcane={'Arcane Shot',14287,6},aimed={'Aimed Shot',20904,6},sniper={'Sniper Shot',1310786,15}}
-spells.hawk={'Hawk',0,6}
+spells.hawk={'Hawk',1293241,6}
+-- A login during combat can defer the first spellbook scan.
+for _,spell in pairs(spells) do spell.id,spell.known=spell[2],false end
 local ends, targets, byID={}, {}, {}
 local db, current, epoch, elapsed=nil,nil,0,0
 local function public(v) return not issecretvalue or not issecretvalue(v) end
@@ -18,7 +20,26 @@ local function targetKey()
  currentGUID=guid or currentGUID
  return currentGUID or epoch
 end
-local function matches(k,s,name) return name==s[1] or (k=='hawk' and (name=='Summon Hawk' or name=='Call Hawk')) end
+-- Ascending rank order. Keep all ranks indexed for downranked casts and auras.
+local registry={
+ mark={1130,14323,14324,14325},
+ sting={1978,13549,13550,13551,13552,13553,13554,13555,25295},
+ arcane={3044,14281,14282,14283,14284,14285,14286,14287},
+ aimed={19434,20900,20901,20902,20903,20904},
+ multi={2643,14288,14289,14290,25294},
+ sniper={1310785,1310786}, -- Other ranks resolve through the client's localized name.
+ hawk={1293241,1293525,1293526,1293527},
+ auto={75}, rapid={3045}, wrath={19574},
+ trueshot={19506,20905,20906},
+ aspect={13165,14318,14319,14320,14321,14322,25296},
+ otherAspect={13163,5118,13159,20043,20190,13161},
+ freezing={1499,14310,14311}, frost={13809},
+ explosive={13813,14316,14317}, immolation={13795,14302,14303,14304,14305},
+}
+local localized={}
+local function family(id,name)
+ return (id and byID[id]) or (name and localized[name])
+end
 local trueshotID,aspectID,autoID
 local buffsScanned,missingTrueshot,missingAspect
 local buffRetry,scanStatus=0,'not scanned'
@@ -44,10 +65,14 @@ local function scanBuffs()
     buffRetry=nil
    end
    break
-  elseif not public(a.name) or type(a.name)~='string' then
-   complete=false
-  elseif a.name=='Trueshot Aura' then trueshot=true
-  elseif a.name=='Aspect of the Hawk' then aspect=true end
+  else
+   local id=public(a.spellId) and a.spellId
+   local name=public(a.name) and a.name
+   local key=family(id,name)
+   if key=='trueshot' then trueshot=true
+   elseif key=='aspect' then aspect=true
+   elseif not id and not name then complete=false end
+  end
   if trueshot and aspect then break end
  end
  -- A partial scan can confirm presence, but cannot establish absence.
@@ -58,58 +83,74 @@ local function scanBuffs()
   scanStatus='both buffs visible'
  end
 end
-local function buffCast(id)
- local name=safe(C_Spell.GetSpellName,id)
- if id==trueshotID or name=='Trueshot Aura' then
-  missingTrueshot=false
- elseif id==aspectID or name=='Aspect of the Hawk' then
-  missingAspect=false
- elseif type(name)=='string' and name:match('^Aspect of the ') then
-  missingAspect=true
+local function buffCast(key)
+ if key=='trueshot' then missingTrueshot=false
+ elseif key=='aspect' then missingAspect=false
+ elseif key=='otherAspect' then missingAspect=true
  else return end
  buffsScanned=false
 end
 local burstIDs={}
 local pendingResolve=false
-local traps,trapIndex={},{}
+local traps={}
 local function resolve()
- burstIDs={}
- traps,trapIndex={},{}
- local oldTrue,oldHawk=trueshotID,aspectID
- trueshotID,aspectID,autoID=nil,nil,nil
- buffsScanned=false
- byID={}
- for k,s in pairs(spells) do s.id=s[2]; s.known=false end
- if C_SpellBook and C_SpellBook.GetNumSpellBookSkillLines then
-  for i=1,C_SpellBook.GetNumSpellBookSkillLines() do
-   local line=C_SpellBook.GetSpellBookSkillLineInfo(i)
-   if line then for j=line.itemIndexOffset+1,line.itemIndexOffset+line.numSpellBookItems do
-    local info=C_SpellBook.GetSpellBookItemInfo(j,Enum.SpellBookSpellBank.Player)
-    if info and info.spellID then
-     local name=safe(C_Spell.GetSpellName,info.spellID)
-     -- Keep one entry per learned trap, using the last rank in spellbook order.
-     if type(name)=='string' and name:match(' Trap$') and safe(C_Spell.IsSpellPassive,info.spellID)~=true then
-      local index=trapIndex[name] or (#traps+1)
-      trapIndex[name]=index
-      traps[index]=info.spellID
-     end
-     if name=='Rapid Fire' then burstIDs.rapid=info.spellID end
-     if name=='Bestial Wrath' then burstIDs.wrath=info.spellID end
-     if name=='Auto Shot' then autoID=info.spellID end
-     if name=='Aspect of the Hawk' then aspectID=info.spellID end
-     if name=='Trueshot Aura' then trueshotID=info.spellID end
-     for k,s in pairs(spells) do if matches(k,s,name) then s.id=info.spellID; s.known=true; byID[info.spellID]=k end end
-    end
-   end end
+ if InCombatLockdown() then pendingResolve=true; return end
+ local book=C_SpellBook
+ if not book then return end
+ local bank=Enum.SpellBookSpellBank.Player
+ local learned,excluded,selected={},{},{}
+ byID,localized={},{}
+ for key,ranks in pairs(registry) do
+  for _,id in ipairs(ranks) do
+   byID[id]=key
+   local name=safe(C_Spell.GetSpellName,id)
+   if name and name~='' then localized[name]=key end
   end
  end
- if InCombatLockdown() then
-  trueshotID=trueshotID or oldTrue
-  aspectID=aspectID or oldHawk
+ -- Check item metadata before falling back to known spells absent from the book.
+ local count=book.GetNumSpellBookSkillLines and book.GetNumSpellBookSkillLines() or 0
+ for i=1,count do
+  local line=book.GetSpellBookSkillLineInfo(i)
+  if line then
+   for j=line.itemIndexOffset+1,line.itemIndexOffset+line.numSpellBookItems do
+    local info=book.GetSpellBookItemInfo(j,bank)
+    local id=info and info.spellID
+    if id then
+     if info.itemType==Enum.SpellBookItemType.Spell and not info.isPassive and not info.isOffSpec then
+      learned[id]=true
+      if not byID[id] then
+       local key=localized[safe(C_Spell.GetSpellName,id)]
+       if key then byID[id]=key; selected[key]=id end
+      end
+     else excluded[id]=true end
+    end
+   end
+  end
  end
- if trueshotID then buffTextures[trueshotID]=safe(C_Spell.GetSpellTexture,trueshotID) or buffTextures[trueshotID] end
- if aspectID then buffTextures[aspectID]=safe(C_Spell.GetSpellTexture,aspectID) or buffTextures[aspectID] end
- for k,s in pairs(spells) do if not s.known and s.id>0 then s.known=safe(IsPlayerSpell,s.id) or safe(IsSpellKnown,s.id) or false end; byID[s.id]=k end
+ for key,ranks in pairs(registry) do
+  for rank=#ranks,1,-1 do
+   local id=ranks[rank]
+   if learned[id] or (not excluded[id] and book.IsSpellKnown and book.IsSpellKnown(id,bank)) then
+    selected[key]=id
+    break
+   end
+  end
+ end
+ for k,s in pairs(spells) do
+  s.id=selected[k] or s[2]
+  s.known=selected[k]~=nil
+ end
+ traps={}
+ for _,key in ipairs({'freezing','frost','explosive','immolation'}) do
+  if selected[key] then traps[#traps+1]=selected[key] end
+ end
+ burstIDs.rapid,burstIDs.wrath=selected.rapid,selected.wrath
+ trueshotID,aspectID,autoID=selected.trueshot,selected.aspect,selected.auto
+ buffsScanned,buffRetry=false,0
+ missingTrueshot,missingAspect=nil,nil
+ for _,id in pairs({trueshotID,aspectID}) do
+  buffTextures[id]=safe(C_Spell.GetSpellTexture,id) or buffTextures[id]
+ end
 end
 -- Keep the original interval so a swipe starts at the correct angle even
 -- when a shot first becomes visible partway through its cooldown.
@@ -181,7 +222,7 @@ local function aura(k)
     local named=public(a.name) and type(a.name)=='string'
     local identified=public(a.spellId) and type(a.spellId)=='number'
     if not named and not identified then readable=false end
-    if (named and a.name==s[1]) or (identified and (a.spellId==s.id or byID[a.spellId]==k)) then
+    if family(identified and a.spellId,named and a.name)==k then
      -- A readable player-filtered match confirms presence even without a timer.
      local expiry=a.expirationTime
      local timed=public(expiry) and type(expiry)=='number' and expiry>0
@@ -717,8 +758,7 @@ local function activeHawks()
    elseif active then
     local named=public(name) and type(name)=='string' and name~=''
     local knownID=public(id) and type(id)=='number' and id>0
-    if (named and matches('hawk',spells.hawk,name)) or
-       (knownID and (byID[id]=='hawk' or id==1293241 or matches('hawk',spells.hawk,safe(C_Spell.GetSpellName,id)))) then
+    if family(knownID and id,named and name)=='hawk' then
      if public(start) and public(duration) and type(start)=='number' and type(duration)=='number' then
       local expiry=start+duration
       if expiry>t then
@@ -1121,10 +1161,11 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
  elseif event=='UNIT_AURA' and public(unit) and unit=='target' then
   removedDebuffs(cast)
  elseif event=='UNIT_SPELLCAST_SUCCEEDED' and public(unit) and unit=='player' and public(id) and id then
-  buffCast(id)
-  local k=byID[id]; if not k then local name=safe(C_Spell.GetSpellName,id); for key,s in pairs(spells) do if matches(key,s,name) then k=key; break end end end
-  if k then
-   local s=spells[k]
+  local key=byID[id] or localized[safe(C_Spell.GetSpellName,id)]
+  buffCast(key)
+  local k=key=='multi' and 'aimed' or key
+  local s=spells[k]
+  if s then
    if k=='sting' or k=='mark' then
     local key=targetKey()
     targets[key]=targets[key] or {}
@@ -1134,11 +1175,17 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
      targets[key].stingInstance=nil
     end
    else
-    local base=safe(C_Spell.GetSpellBaseCooldown,s.id)
+    -- Use the actual cast rank, including Multi-Shot on the Aimed Shot timer.
+    local cd=safe(C_Spell.GetSpellCooldown,id)
+    local base=safe(C_Spell.GetSpellBaseCooldown or GetSpellBaseCooldown,id)
     local duration=type(base)=='number' and base>0 and base/1000 or s[3]
-    ends[k],durations[k]=now()+duration,duration
+    local start=now()
+    if cd and public(cd.duration) and type(cd.duration)=='number' and cd.duration>1.6 then
+     duration=cd.duration
+     if public(cd.startTime) and type(cd.startTime)=='number' and cd.startTime>0 then start=cd.startTime end
+    end
+    ends[k],durations[k]=start+duration,duration
     if k=='hawk' then
-
      hawkNext=false
      castAt=now()
      olderHawk,newerHawk= newerHawk,castAt+18
@@ -1149,7 +1196,7 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
      ends.hawk,durations.hawk=ends.arcane,duration
     end
    end
-  elseif safe(C_Spell.GetSpellName,id)=='Multi-Shot' then ends.aimed,durations.aimed=now()+6,6 end
+  end
  end
  update()
 end)
@@ -1467,7 +1514,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if missing==nil then return 'unknown' end
    return missing and 'missing' or 'active'
   end
-  print('FNS 1.29.0',scanStatus)
+  print('FNS 1.30.0',scanStatus)
   print('Trueshot Aura',status('trueshot',trueshotID,missingTrueshot))
   print('Aspect of the Hawk',status('aspect',aspectID,missingAspect))
   if not enabled('sting') then print('Serpent Sting disabled')
@@ -1478,7 +1525,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  elseif cmd=='why' then
-  print('FNS 1.29.0',db.spec,table.concat(db.profiles[db.spec].order,db.spec=='bm' and ' + ' or ' > '))
+  print('FNS 1.30.0',db.spec,table.concat(db.profiles[db.spec].order,db.spec=='bm' and ' + ' or ' > '))
   if UnitExists('target') then
    print('Mark',aura('mark') and 'active' or 'missing','Sting',aura('sting') and 'active' or 'missing')
   end
