@@ -1108,7 +1108,14 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id)
   end
   nextScan=0
  elseif event=='PLAYER_TARGET_CHANGED' then
-  targets[epoch]=nil
+  -- Anonymous records cannot survive a target switch. Keep GUIDs only
+  -- while a debuff or in-flight Sting can still matter on a return visit.
+  local time=now()
+  for key,record in pairs(targets) do
+   if key==epoch or math.max(record.mark or 0,record.sting or 0,record.stingPending or 0)<=time then
+    targets[key]=nil
+   end
+  end
   currentGUID=nil
   epoch=epoch+1
  elseif event=='UNIT_AURA' and public(unit) and unit=='target' then
@@ -1150,7 +1157,27 @@ for _,e in ipairs({'PLAYER_LOGIN','PLAYER_DEAD','PLAYER_TOTEM_UPDATE','PLAYER_EN
 local driver=CreateFrame('Frame')
 driver:SetScript('OnUpdate',function(_,dt) elapsed=elapsed+dt; if elapsed>=.12 then elapsed=0; update() end end)
 local panel=CreateFrame('Frame','ForeverNextShotSettings',UIParent,'BasicFrameTemplateWithInset')
-panel:SetSize(330,682); panel:SetPoint('CENTER',UIParent,'CENTER',-260,0); panel:SetClampedToScreen(true); panel:SetFrameStrata('DIALOG'); panel:Hide(); panel:SetMovable(true); panel:EnableMouse(true); panel:RegisterForDrag('LeftButton'); panel:SetScript('OnDragStart',panel.StartMoving); panel:SetScript('OnDragStop',panel.StopMovingOrSizing)
+panel:SetSize(330,682)
+panel:SetClampedToScreen(true)
+panel:SetFrameStrata('DIALOG')
+panel:Hide()
+panel:SetMovable(true)
+panel:EnableMouse(true)
+panel:RegisterForDrag('LeftButton')
+table.insert(UISpecialFrames,'ForeverNextShotSettings')
+panel:SetScript('OnDragStart',function(self)
+ self.dragging=true
+ self:StartMoving()
+end)
+local function finishPanelDrag(self)
+ if not self.dragging then return end
+ self.dragging=nil
+ self:StopMovingOrSizing()
+ local x,y=self:GetCenter()
+ local cx,cy=UIParent:GetCenter()
+ if x and y and cx and cy then db.panelOffset={x-cx,y-cy} end
+end
+panel:SetScript('OnDragStop',finishPanelDrag)
 local heading=panel:CreateFontString(nil,'OVERLAY','GameFontHighlight'); heading:SetPoint('TOP',0,-8); heading:SetText('Forever Next Shot')
 local checks={}; local refresh
 local function button(text,x,y,fn)
@@ -1319,13 +1346,21 @@ grip:SetScript('OnDragStart',function()
 end)
 grip:SetScript('OnDragStop',finishResize)
 grip:SetScript('OnHide',finishResize)
-panel:SetScript('OnShow',function()
+panel:SetScript('OnShow',function(self)
+ local offset=db.panelOffset
+ self:ClearAllPoints()
+ if type(offset)=='table' and type(offset[1])=='number' and type(offset[2])=='number' then
+  self:SetPoint('CENTER',UIParent,'CENTER',offset[1],offset[2])
+ else
+  self:SetPoint('CENTER',UIParent,'CENTER',-260,0)
+ end
  editing=true
  endPlacement()
  buildSamples()
  update()
 end)
-panel:SetScript('OnHide',function()
+panel:SetScript('OnHide',function(self)
+ finishPanelDrag(self)
  hawkRow:Hide()
  for _,frame in ipairs({badge,buffBadge,sniperBadge,trapBadge}) do frame:SetAlpha(1); frame:Hide() end
  editing=false

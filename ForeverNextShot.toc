@@ -1,4 +1,4 @@
-## Interface: 120001, 120000, 16001
+## Interface: 16001
 ## Title: Forever Next Shot
 ## Version: 1.29.0
 ## Notes: Marksmanship shot priority and Beast Mastery reminders
