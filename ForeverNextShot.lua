@@ -42,13 +42,17 @@ end
 -- Forget the association on every target change, including unknown targets.
 local currentGUID
 local function targetKey()
- if InCombatLockdown() then return currentGUID or epoch end
- local guid=read(UnitGUID,'target')
- if guid and not currentGUID and targets[epoch] then
-  targets[guid],targets[epoch]=targets[epoch],nil
+ if currentGUID then return currentGUID end
+ -- Combat can restrict aura scans while still allowing a public target GUID.
+ local ok,guid=pcall(read,UnitGUID,'target')
+ if not ok or not guid then return epoch end
+ if targets[epoch] then
+  local record=targets[guid] or {}
+  for k,v in pairs(targets[epoch]) do record[k]=v end
+  targets[guid],targets[epoch]=record,nil
  end
- currentGUID=guid or currentGUID
- return currentGUID or epoch
+ currentGUID=guid
+ return guid
 end
 -- Restricted aura queries can fail before returning a value. In combat use
 -- cast timers and readable event data unless the client explicitly allows scans.
@@ -66,7 +70,7 @@ local registry={
  sniper={1310785,1310786}, -- Other ranks resolve through the client's localized name.
  hawk={1293241,1293525,1293526,1293527},
  rapid={3045}, wrath={19574},
- trueshot={19506,20905,20906},
+ trueshot={1299346,1299348,19506,20905,20906},
  aspect={13165,14318,14319,14320,14321,14322,25296},
  otherAspect={13163,5118,13159,20043,20190,13161},
  freezing={1499,14310,14311}, frost={13809},
@@ -80,6 +84,36 @@ local trueshotID,aspectID
 local buffsScanned,missingTrueshot,missingAspect
 local scanStatus='not scanned'
 local buffTextures={}
+-- Remember public instance IDs so a cancellation can be handled even when
+-- the client no longer permits a full player scan.
+work.buffIDs={}
+function work.rememberBuff(key,a)
+ if key~='trueshot' and key~='aspect' then return end
+ local id=a.auraInstanceID
+ work.buffIDs[key]=public(id) and id or nil
+ if key=='trueshot' then missingTrueshot=false else missingAspect=false end
+end
+function work.playerBuffChange(info)
+ buffsScanned=false
+ if not public(info) or type(info)~='table' then return end
+ local removed=info.removedAuraInstanceIDs
+ if public(removed) and type(removed)=='table' then
+  for _,id in ipairs(removed) do
+   if public(id) then
+    if id==work.buffIDs.trueshot then missingTrueshot=true; work.buffIDs.trueshot=nil end
+    if id==work.buffIDs.aspect then missingAspect=true; work.buffIDs.aspect=nil end
+   end
+  end
+ end
+ local added=info.addedAuras
+ if public(added) and type(added)=='table' then
+  for _,a in ipairs(added) do
+   if public(a) then
+    work.rememberBuff(family(public(a.spellId) and a.spellId,public(a.name) and a.name),a)
+   end
+  end
+ end
+end
 local function scanBuffs()
  if not trueshotID and not aspectID then return end
  if buffsScanned then return end
@@ -91,8 +125,10 @@ local function scanBuffs()
     and not (C_Secrets and C_Secrets.ShouldAurasBeSecret and C_Secrets.ShouldAurasBeSecret()) then
   local function present(key)
    for _,id in ipairs(registry[key]) do
-    if read(C_UnitAuras.GetPlayerAuraBySpellID,id) then return true end
+    local a=read(C_UnitAuras.GetPlayerAuraBySpellID,id)
+    if a then work.rememberBuff(key,a); return true end
    end
+   work.buffIDs[key]=nil
    return false
   end
   missingTrueshot=trueshotID and not present('trueshot')
@@ -117,6 +153,7 @@ local function scanBuffs()
    local id=public(a.spellId) and a.spellId
    local name=public(a.name) and a.name
    local key=family(id,name)
+   work.rememberBuff(key,a)
    if key=='trueshot' then trueshot=true
    elseif key=='aspect' then aspect=true
    elseif not id and not name then complete=false end
@@ -1227,12 +1264,13 @@ local function updateDisplay()
   endPlacement()
  end
  if editing then previewIcon(); return end
+ -- Cache player buffs before combat, even if the target HUD is hidden.
+ scanBuffs()
  work.dead=read(UnitIsDeadOrGhost,'target')==true
  if not UnitExists('target') or read(UnitCanAttack,'player','target')~=true or work.dead or (db.combat and not combat) then
   F:Hide()
   return
  end
- scanBuffs()
  local hasTiles=showTiles(false)
  local sniperVisible=paintSniper(false)
  local needsBuff=updateBuffBadge()
@@ -1285,7 +1323,7 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
  end
  if event=='UNIT_HEALTH' and work.dead==(read(UnitIsDeadOrGhost,'target')==true) then return end
  if event=='UNIT_AURA' then
-  if public(unit) and unit=='player' then buffsScanned=false
+  if public(unit) and unit=='player' then work.playerBuffChange(cast)
   elseif public(unit) and unit=='target' then
    if not work.targetChanged(cast) then return end
    wipe(work.auras)
@@ -1688,7 +1726,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
  end
  if cmd=='debuffs' then
   if not UnitExists('target') then print('FNS: no target'); return end
-  print('FNS 1.33.3 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none')
+  print('FNS 1.33.4 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none')
   -- Report the existing state even if a subsequent UI refresh fails.
   local record=targets[currentGUID or epoch] or {}
   for _,key in ipairs({'mark','sting'}) do
@@ -1711,7 +1749,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if missing==nil then return 'unknown' end
    return missing and 'missing' or 'active'
   end
-  print('FNS 1.33.3',scanStatus)
+  print('FNS 1.33.4',scanStatus)
   print('Trueshot Aura',status('trueshot',trueshotID,missingTrueshot))
   print('Aspect of the Hawk',status('aspect',aspectID,missingAspect))
   if not enabled('sting') then print('Serpent Sting disabled')
@@ -1722,7 +1760,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  elseif cmd=='why' then
-  print('FNS 1.33.3',work.profile(),table.concat(tiles[work.profile()],' + '))
+  print('FNS 1.33.4',work.profile(),table.concat(tiles[work.profile()],' + '))
   if UnitExists('target') then
    print('Mark',aura('mark') and 'active' or 'missing','Sting',aura('sting') and 'active' or 'missing')
   end

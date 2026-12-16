@@ -25,7 +25,10 @@ function CreateFrame(kind,name,layer,_,level)
  GetVertexColor=function() return 1,1,1 end,GetCenter=function() return 0,0 end,
  CreateTexture=CreateFrame,CreateFrame=CreateFrame,CreateMaskTexture=CreateFrame,CreateFontString=CreateFrame,CreateAnimationGroup=CreateFrame,CreateAnimation=CreateFrame,
  SetCooldownFromDurationObject=function(self,d) native=d end}
- obj.SetTexture=function(self,value) self.texture=value end
+ obj.SetTexture=function(self,value)
+  self.texture=value
+  if type(kind)=='table' and kind.anchor=='TOPLEFT' then kind.badgeTexture=value end
+ end
  obj.SetDesaturated=function(self,value) self.gray=value end
  obj.SetText=function(self,value)
   self.textValue=value
@@ -195,6 +198,34 @@ assert(outlines[1].shown,'unmatched cast counted')
 event('PLAYER_TARGET_CHANGED'); pending()
 assert(outlines[1].red and not outlines[2].red,'old target estimates carried over')
 
+-- Combat may hide auras while still exposing a stable target GUID.
+local combatGUID
+function UnitGUID() return combatGUID end
+local function switchTarget(guid)
+ combatGUID=guid
+ event('PLAYER_TARGET_CHANGED'); pending()
+end
+switchTarget('combat-A')
+event('UNIT_SPELLCAST_SENT','player','SECRET','markA',14325)
+event('UNIT_SPELLCAST_SUCCEEDED','player','markA','SECRET'); pending()
+event('UNIT_SPELLCAST_SENT','player','SECRET','stingA',25295)
+event('UNIT_SPELLCAST_SUCCEEDED','player','stingA','SECRET'); pending()
+assert(not outlines[1].shown and not outlines[2].shown,'initial combat timers')
+switchTarget('combat-B')
+assert(outlines[1].shown and outlines[1].red,'A timers leaked to B')
+switchTarget('combat-A')
+assert(not outlines[1].shown and not outlines[2].shown,'lost timers on return to A')
+switchTarget('SECRET')
+assert(outlines[1].shown and outlines[1].red,'A timers leaked to unknown target')
+event('UNIT_AURA','target',{addedAuras={{spellId=14325,auraInstanceID=90}}}); pending()
+assert(not outlines[1].red,'anonymous Mark missing')
+switchTarget('SECRET')
+assert(outlines[1].red,'secret GUID reused across targets')
+t=t+16
+switchTarget('combat-A')
+assert(outlines[1].shown and not outlines[1].red,'Sting expired while away from A')
+switchTarget('SECRET')
+
 -- A combat delta may be the only readable evidence of an application.
 event('UNIT_AURA','target',{addedAuras={
  {spellId=14325,auraInstanceID=91},
@@ -359,4 +390,35 @@ end
 db.roundIcons=false
 event('SPELL_UPDATE_COOLDOWN'); pending()
 assert(outlines[1].red and outlines[2].green,'square reminders lost color')
+-- Trueshot must return after cancellation, including during restricted scans.
+local buff
+for _,frame in ipairs(frames) do
+ if frame.anchor=='TOPLEFT' and frame.point=='TOPRIGHT' then buff=frame end
+end
+assert(buff,'missing buff badge')
+local rank,active=1299348,true
+C_SpellBook.IsSpellKnown=function(id) return id==rank or id==20904 end
+C_UnitAuras.GetPlayerAuraBySpellID=function(id)
+ if id==rank and active then return {spellId=rank,auraInstanceID=777} end
+end
+for _,id in ipairs({1299346,1299348,19506,20905,20906}) do
+ rank=id
+ event('SPELLS_CHANGED'); pending()
+ assert(not buff.shown)
+ active=false
+ event('UNIT_AURA','player',{removedAuraInstanceIDs={777}}); pending()
+ assert(buff.shown and buff.badgeTexture==rank,'missing Trueshot '..rank)
+ active=true
+ event('UNIT_AURA','player',{addedAuras={{spellId=rank,auraInstanceID=777}}}); pending()
+ assert(not buff.shown)
+end
+function InCombatLockdown() return true end
+C_Secrets.ShouldAurasBeSecret=function() return true end
+event('PLAYER_REGEN_DISABLED'); pending()
+event('UNIT_AURA','player',{removedAuraInstanceIDs={778}}); pending()
+assert(not buff.shown)
+event('UNIT_AURA','player',{removedAuraInstanceIDs={777}}); pending()
+assert(buff.shown and buff.badgeTexture==rank,'Trueshot removal in combat')
+event('UNIT_AURA','player',{addedAuras={{spellId=rank,auraInstanceID=779}}}); pending()
+assert(not buff.shown)
 print('Forever Next Shot smoke tests passed')
