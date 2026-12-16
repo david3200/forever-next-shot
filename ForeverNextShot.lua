@@ -175,9 +175,13 @@ local function buffCast(key)
  buffsScanned=false
 end
 local burstIDs={}
--- db.spec is the live profile. Previewing a tab never changes saved mode.
-function work.profile()
+-- db.spec is the live profile. Previewing a profile never changes saved mode.
+function work.editProfile()
  return work.preview or db.spec
+end
+function work.profile()
+ if work.preview and not InCombatLockdown() then return work.preview end
+ return db.spec
 end
 function work.selectProfile()
  if db.specMode=='mm' or db.specMode=='bm' then
@@ -1150,7 +1154,7 @@ local function paintDebuff(slot,k,active,expires,estimated)
    end
   end
  end
- if value~='' and remaining>0 and not editing then work.wake(expires-remaining+1) end
+ if value~='' and remaining>0 and (not editing or InCombatLockdown()) then work.wake(expires-remaining+1) end
  slot.text:SetText(value)
  slot.text:SetScale(#value>=5 and .82 or 1)
  if remaining>0 and remaining<=3 then slot.text:SetTextColor(1,.67,.2)
@@ -1263,7 +1267,7 @@ local function updateDisplay()
   stopDragging()
   endPlacement()
  end
- if editing then previewIcon(); return end
+ if edit then previewIcon(); return end
  -- Cache player buffs before combat, even if the target HUD is hidden.
  scanBuffs()
  work.dead=read(UnitIsDeadOrGhost,'target')==true
@@ -1290,8 +1294,9 @@ local function update()
  work.deadline=nil
  wipe(work.texts)
  updateDisplay()
- if db then syncHawks(); paintHawks(editing) end
- if editing then work.wake(previewStart+(math.floor((now()-previewStart)/2)+1)*2) end
+ local preview=editing and not InCombatLockdown()
+ if db then syncHawks(); paintHawks(preview) end
+ if preview then work.wake(previewStart+(math.floor((now()-previewStart)/2)+1)*2) end
  if work.deadline then
   work.timer=C_Timer.NewTimer(math.max(.01,work.deadline-now()+.003),work.queue)
  end
@@ -1427,8 +1432,8 @@ F:RegisterUnitEvent('UNIT_SPELLCAST_SENT','player')
 F:RegisterUnitEvent('UNIT_FLAGS','target','player')
 F:RegisterUnitEvent('UNIT_FACTION','target','player')
 F:RegisterUnitEvent('UNIT_HEALTH','target')
-local panel=CreateFrame('Frame','ForeverNextShotSettings',UIParent,'BasicFrameTemplateWithInset')
-panel:SetSize(330,682)
+local panel=CreateFrame('Frame','ForeverNextShotSettings',UIParent)
+panel:SetSize(660,480)
 panel:SetClampedToScreen(true)
 panel:SetFrameStrata('DIALOG')
 panel:Hide()
@@ -1449,110 +1454,191 @@ local function finishPanelDrag(self)
  if x and y and cx and cy then db.panelOffset={x-cx,y-cy} end
 end
 panel:SetScript('OnDragStop',finishPanelDrag)
-local heading=panel:CreateFontString(nil,'OVERLAY','GameFontHighlight'); heading:SetPoint('TOP',0,-8); heading:SetText('Forever Next Shot')
-local checks={}; local refresh
-local function button(text,x,y,fn)
- local b=CreateFrame('Button',nil,panel,'UIPanelButtonTemplate'); b:SetSize(130,26); b:SetPoint('TOPLEFT',x,y); b:SetText(text); b:SetScript('OnClick',fn); return b
-end
-function work.setMode(choice)
- db.specMode=choice
- work.selectProfile()
- work.preview=nil
- if editing then refresh() end
- update()
-end
-local function chooseProfile(choice)
- if db.specMode=='auto' then
-  work.preview=choice
-  refresh()
-  update()
- else
-  work.setMode(choice)
+local refresh
+local function createSettings()
+ local names={mm='Marksmanship',bm='Beast Mastery'}
+ local pages,tabs,rows={},{},{}
+ local active='General'
+ local function fill(parent,r,g,b,a)
+  local t=parent:CreateTexture(nil,'BACKGROUND')
+  t:SetAllPoints()
+  t:SetColorTexture(r,g,b,a or 1)
+  return t
  end
-end
-button('Marksmanship',18,-36,function() chooseProfile('mm') end)
-button('Beast Mastery',180,-36,function() chooseProfile('bm') end)
-local mode=panel:CreateFontString(nil,'OVERLAY','GameFontNormalSmall')
-mode:SetPoint('RIGHT',panel,'TOPRIGHT',-18,-78)
-local function displayOption(text,y,click)
- local c=CreateFrame('CheckButton',nil,panel,'UICheckButtonTemplate')
- c:SetPoint('TOPLEFT',18,y)
- local t=c:CreateFontString(nil,'OVERLAY','GameFontHighlight')
- t:SetPoint('LEFT',c,'RIGHT',4,0)
- t:SetText(text)
- c:SetScript('OnClick',click)
- return c
-end
-work.autoSpec=displayOption('Auto-detect specialization',-63,function(self)
- work.setMode(self:GetChecked() and 'auto' or work.profile())
-end)
-function work.refreshMode()
- work.autoSpec:SetChecked(db.specMode=='auto')
- local live=db.spec:upper()
- mode:SetText(work.profile()==db.spec and 'Live '..live or live..' / View '..work.profile():upper())
-end
-local function section(title,y)
- local t=panel:CreateFontString(nil,'OVERLAY','GameFontNormal')
- t:SetPoint('TOPLEFT',20,y)
- t:SetText(title)
-end
-section('Aura Reminders',-253)
-section('Ready Cooldowns',-405)
-section('Display Settings',-495)
-local fixed={arcane=-92,hawk=-92,aimed=-122,sniper=-182,trueshot=-270,aspect=-300,mark=-330,sting=-360}
-local labels={
- sniper='Sniper Shot cooldown', hawk='Summon Hawk',
- trueshot='Trueshot Aura (top left)', aspect='Aspect of the Hawk (top left)',
- mark="Hunter's Mark |cffff6666(red glow)|r",
- sting='Serpent Sting |cffc2f505(poison glow)|r'
-}
-for _,k in ipairs({'arcane','aimed','sniper','hawk','trueshot','aspect','mark','sting'}) do
- local key=k
- checks[k]=displayOption(labels[k] or spells[k][1],fixed[k],function(self)
-  db.profiles[work.profile()][key]=not not self:GetChecked()
+ local function text(parent,x,y,value,font)
+  local label=parent:CreateFontString(nil,'OVERLAY',font or 'GameFontHighlight')
+  label:SetPoint('TOPLEFT',x,-y)
+  label:SetText(value)
+  return label
+ end
+ local function bar(parent,x,y,w,h,r,g,b)
+  local t=parent:CreateTexture(nil,'ARTWORK')
+  t:SetPoint('TOPLEFT',x,-y)
+  t:SetSize(w,h)
+  t:SetColorTexture(r,g,b)
+  return t
+ end
+ local function hover(parent)
+  local t=parent:CreateTexture(nil,'HIGHLIGHT')
+  t:SetAllPoints()
+  t:SetColorTexture(1,.86,.55,.075)
+ end
+ local function button(parent,x,y,w,label,click)
+  local b=CreateFrame('Button',nil,parent)
+  b:SetSize(w,28)
+  b:SetPoint('TOPLEFT',x,-y)
+  fill(b,.15,.18,.22)
+  hover(b)
+  b:SetFontString(text(b,11,7,label))
+  b:SetText(label)
+  b:SetScript('OnClick',click)
+  return b
+ end
+ fill(panel,.045,.055,.075,.99)
+ bar(panel,0,0,660,2,.78,.58,.27)
+ bar(panel,16,87,628,1,.22,.24,.27)
+ button(panel,620,10,28,'X',function() panel:Hide() end)
+ local title=text(panel,22,15,'Forever Next Shot','GameFontNormalLarge')
+ title:SetTextColor(1,.82,.48)
+ text(panel,22,55,'Editing profile','GameFontHighlight')
+ local status=text(panel,359,55,'')
+ local selector=button(panel,127,47,196,'',nil)
+ for i=0,4 do
+  bar(selector,170+i,11+i,10-2*i,1,1,.82,.48)
+ end
+ local menu=CreateFrame('Frame',nil,panel)
+ menu:SetPoint('TOPLEFT',selector,'BOTTOMLEFT',0,0)
+ menu:SetSize(196,64)
+ menu:SetFrameStrata('FULLSCREEN_DIALOG')
+ menu:EnableMouse(true)
+ fill(menu,.08,.09,.12)
+ menu:Hide()
+ panel:SetScript('OnMouseDown',function() menu:Hide() end)
+ selector:SetScript('OnClick',function() menu:SetShown(not menu:IsShown()) end)
+ for i,key in ipairs({'mm','bm'}) do
+  button(menu,4,4+(i-1)*28,188,names[key],function()
+   menu:Hide()
+   work.preview=key~=db.spec and key or nil
+   refresh()
+   update()
+  end)
+ end
+ local function showPage(name)
+  menu:Hide()
+  active=name
+  for id,page in pairs(pages) do
+   page:SetShown(id==name)
+   local tab=tabs[id]
+   tab.bg:SetShown(id==name)
+   tab.edge:SetShown(id==name)
+   if id==name then tab.label:SetTextColor(1,.82,.48)
+   else tab.label:SetTextColor(.78,.82,.88) end
+  end
+ end
+ for i,name in ipairs({'General','Abilities','Auras','Cooldowns','Appearance'}) do
+  local tab=CreateFrame('Button',nil,panel)
+  tab:SetSize(145,38)
+  tab:SetPoint('TOPLEFT',12,-96-(i-1)*42)
+  tabs[name]={bg=fill(tab,.19,.16,.12),edge=bar(tab,0,0,3,38,.96,.73,.34),
+   label=text(tab,12,12,name)}
+  hover(tab)
+  tab:SetScript('OnClick',function() showPage(name) end)
+  local page=CreateFrame('Frame',nil,panel)
+  pages[name]=page
+  page:SetSize(479,365)
+  page:SetPoint('TOPLEFT',168,-96)
+  fill(page,.09,.105,.13)
+  text(page,18,16,name,'GameFontNormalLarge'):SetTextColor(1,.82,.48)
+  bar(page,18,43,443,1,.21,.23,.27)
+ end
+ showPage(active)
+ text(panel,24,437,'Auto-save enabled','GameFontHighlightSmall'):SetTextColor(.68,.73,.8)
+ function work.setMode(choice)
+  db.specMode=choice
+  work.selectProfile()
+  work.preview=nil
+  if editing then refresh() end
   update()
- end)
+ end
+ local function option(page,index,title,hint,get,set,profile)
+  local c=CreateFrame('CheckButton',nil,pages[page])
+  c:SetPoint('TOPLEFT',10,-46-(index-1)*59)
+  c:SetSize(459,58)
+  hover(c)
+  text(c,8,10,title)
+  text(c,8,30,hint,'GameFontHighlightSmall'):SetTextColor(.72,.76,.82)
+  bar(c,8,57,443,1,.15,.17,.20)
+  local track=bar(c,414,19,36,18,.25,.29,.34)
+  local knob=c:CreateTexture(nil,'OVERLAY')
+  knob:SetSize(12,12)
+  knob:SetColorTexture(1,1,1)
+  c:SetScript('OnClick',function(self)
+   menu:Hide()
+   set(not not self:GetChecked())
+   refresh()
+   update()
+  end)
+  rows[#rows+1]={control=c,get=get,profile=profile,track=track,knob=knob}
+ end
+ local function setting(page,index,key,title,hint,profile)
+  option(page,index,title,hint,function() return db.profiles[work.editProfile()][key]~=false end,
+   function(value) db.profiles[work.editProfile()][key]=value end,profile)
+ end
+ option('General',1,'Auto-detect specialization','Switch the HUD when your specialization changes.',
+  function() return db.specMode=='auto' end,
+  function(value)
+   if value then work.setMode('auto') else db.specMode=db.spec end
+  end)
+ local guidance=text(pages.General,18,310,'','GameFontHighlightSmall')
+ local apply=button(pages.General,18,301,299,'',function() work.setMode(work.editProfile()) end)
+ option('General',2,'Show outside combat','Show the HUD when you have a hostile target.',
+  function() return not db.combat end,function(v) db.combat=not v end)
+ option('General',3,'Show minimap button','Open settings from the minimap.',
+  function() return db.minimap~=false end,function(v) db.minimap=v; syncMini() end)
+ option('General',4,'Lock HUD position','Prevent dragging when settings are closed.',
+  function() return db.locked end,setLocked)
+ setting('Abilities',1,'arcane','Arcane Shot','Show the Arcane Shot tile.','mm')
+ setting('Abilities',1,'hawk','Summon Hawk','Show the Summon Hawk tile.','bm')
+ setting('Abilities',2,'aimed','Aimed Shot','Show the Aimed Shot tile.')
+ setting('Abilities',3,'sniper','Sniper Shot cooldown','Show the timer below the left tile.','mm')
+ setting('Abilities',3,'arcane','Arcane Shot with two Hawks','Replace Summon Hawk while two Hawks are active.','bm')
+ setting('Auras',1,'trueshot','Trueshot Aura','Show a reminder at the top left when missing.')
+ setting('Auras',2,'aspect','Aspect of the Hawk','Show a reminder at the top left when missing.')
+ setting('Auras',3,'mark',"Hunter's Mark",'A red glow means your target needs a mark.')
+ setting('Auras',4,'sting','Serpent Sting','A green glow means your target needs a sting.')
+ setting('Auras',5,'debuffTimers','Show Mark and Sting timers','Show remaining time below the shot icons.')
+ setting('Cooldowns',1,'wrath','Bestial Wrath','Show when Bestial Wrath is ready.')
+ setting('Cooldowns',2,'rapid','Rapid Fire','Show when Rapid Fire is ready.')
+ setting('Cooldowns',3,'trinkets','On-use trinkets','Show equipped trinkets with a usable effect.')
+ setting('Cooldowns',4,'traps','Traps','Show traps when available.')
+ option('Appearance',2,'Round icons','Use circular icons for both specializations.',
+  function() return db.roundIcons==true end,function(v) db.roundIcons=v end)
+ setting('Appearance',3,'hawkCount','Hawk timers','Show remaining summon times below the Hawk tile.','bm')
+ option('Appearance',4,'Hide Blizzard Hawk row','Hide the default summon display.',
+  function() return db.profiles.bm.hideBlizzardRow==true end,
+  function(v) db.profiles.bm.hideBlizzardRow=v end,'bm')
+ local function sync()
+  local profile=work.editProfile()
+  selector:SetText(names[profile])
+  status:SetText('|cff94dcb4Active HUD|r   '..names[db.spec])
+  local manual=db.specMode~='auto'
+  guidance:SetText('Choose another profile above to switch the active HUD.')
+  guidance:SetShown(manual and profile==db.spec)
+  apply:SetShown(manual and profile~=db.spec)
+  apply:SetText('Use '..names[profile]..' for gameplay')
+  for _,row in ipairs(rows) do
+   row.control:SetShown(not row.profile or row.profile==profile)
+   local on=row.get()
+   row.control:SetChecked(on)
+   row.knob:ClearAllPoints()
+   row.knob:SetPoint('TOPLEFT',on and 435 or 417,-22)
+   if on then row.track:SetColorTexture(.18,.55,.42)
+   else row.track:SetColorTexture(.28,.31,.36) end
+  end
+ end
+ return pages.Appearance,sync,menu
 end
-local arcaneSwap=displayOption('Show Arcane Shot with two Hawks',-212,function(self)
- db.profiles.bm.arcane=not not self:GetChecked()
- update()
-end)
-local timerOption=displayOption('Show Mark and Sting timers',-152,function(self)
- db.profiles[work.profile()].debuffTimers=not not self:GetChecked()
- update()
-end)
-local hideRowOption=displayOption('Hide Blizzard row',-182,function(self)
- db.profiles.bm.hideBlizzardRow=not not self:GetChecked()
- update()
-end)
-hideRowOption:ClearAllPoints()
-hideRowOption:SetPoint('TOPLEFT',163,-182)
-local countOption=displayOption('Hawk timers',-182,function(self)
- db.profiles.bm.hawkCount=not not self:GetChecked()
- update()
-end)
-local cooldownChecks={}
-local function cooldownOption(key,text,x,y)
- local c=displayOption(text,y,function(self)
-  db.profiles[work.profile()][key]=not not self:GetChecked()
-  update()
- end)
- c:ClearAllPoints()
- c:SetPoint('TOPLEFT',x,y)
- cooldownChecks[key]=c
-end
-cooldownOption('wrath','Bestial Wrath',18,-422)
-cooldownOption('rapid','Rapid Fire',173,-422)
-cooldownOption('trinkets','On-use trinkets',18,-452)
-cooldownOption('traps','Traps',173,-452)
-local targetOption=displayOption('Show on hostile target out of combat',-514,function(self)
- db.combat=not self:GetChecked()
- update()
-end)
-local miniOption=displayOption('Show minimap button',-544,function(self)
- db.minimap=not not self:GetChecked()
- syncMini()
-end)
+local appearance,syncSettings,profileMenu=createSettings()
 local function moveIcon()
  if positioning then
   stopDragging()
@@ -1567,18 +1653,10 @@ local function moveIcon()
  end
  update()
 end
-local lockOption=displayOption('Lock icon when settings are closed',-574,function(self)
- setLocked(not not self:GetChecked())
-end)
-
-local roundOption=displayOption('Round icons',-604,function(self)
- db.roundIcons=not not self:GetChecked()
- update()
-end)
-local sizeText=panel:CreateFontString(nil,'OVERLAY','GameFontHighlight')
-sizeText:SetPoint('TOPLEFT',24,-646)
-local sizeSlider=CreateFrame('Slider',nil,panel)
-sizeSlider:SetPoint('TOPLEFT',136,-640)
+local sizeText=appearance:CreateFontString(nil,'OVERLAY','GameFontHighlight')
+sizeText:SetPoint('TOPLEFT',18,-66)
+local sizeSlider=CreateFrame('Slider',nil,appearance)
+sizeSlider:SetPoint('TOPLEFT',150,-61)
 sizeSlider:SetSize(170,24)
 sizeSlider:SetOrientation('HORIZONTAL')
 sizeSlider:SetMinMaxValues(24,200)
@@ -1630,12 +1708,14 @@ panel:SetScript('OnShow',function(self)
   self:SetPoint('CENTER',UIParent,'CENTER',-260,0)
  end
  editing=true
+ refresh()
  endPlacement()
  buildSamples()
  update()
 end)
 panel:SetScript('OnHide',function(self)
  finishPanelDrag(self)
+ profileMenu:Hide()
  hawkRow:Hide()
  for _,frame in ipairs({badge,buffBadge,sniperRow,trapBadge}) do frame:SetAlpha(1); frame:Hide() end
  editing=false
@@ -1653,32 +1733,11 @@ refresh=function()
 
  syncingSize=false
 
- for key,c in pairs(cooldownChecks) do c:SetChecked(enabled(key)) end
- roundOption:SetChecked(db.roundIcons==true)
- lockOption:SetChecked(db.locked)
- local bmActive=work.profile()=='bm'
- work.refreshMode()
- timerOption:SetChecked(enabled('debuffTimers'))
- checks.arcane:SetShown(not bmActive)
- checks.sniper:SetShown(not bmActive)
- checks.hawk:SetShown(bmActive)
- countOption:SetShown(bmActive)
- hideRowOption:SetShown(bmActive)
- arcaneSwap:SetShown(bmActive)
- if bmActive then
-  countOption:SetChecked(enabled('hawkCount'))
-  hideRowOption:SetChecked(db.profiles.bm.hideBlizzardRow==true)
-  arcaneSwap:SetChecked(enabled('arcane'))
- end
- targetOption:SetChecked(not db.combat)
- miniOption:SetChecked(db.minimap~=false)
- for k,c in pairs(checks) do
-  c:SetChecked(enabled(k))
- end
+ syncSettings()
 end
 work.refreshSettings=refresh
 local function toggleSettings()
- if panel:IsShown() then panel:Hide() else refresh(); panel:Show() end
+ if panel:IsShown() then panel:Hide() else panel:Show() end
 end
 work.toggleSettings=toggleSettings
 SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)

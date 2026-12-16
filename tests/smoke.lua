@@ -25,6 +25,9 @@ function CreateFrame(kind,name,layer,_,level)
  GetVertexColor=function() return 1,1,1 end,GetCenter=function() return 0,0 end,
  CreateTexture=CreateFrame,CreateFrame=CreateFrame,CreateMaskTexture=CreateFrame,CreateFontString=CreateFrame,CreateAnimationGroup=CreateFrame,CreateAnimation=CreateFrame,
  SetCooldownFromDurationObject=function(self,d) native=d end}
+ if type(kind)=='table' and kind.isOption and layer=='OVERLAY' and name==nil then
+  kind.knob=obj
+ end
  obj.SetTexture=function(self,value)
   self.texture=value
   if type(kind)=='table' and kind.anchor=='TOPLEFT' then kind.badgeTexture=value end
@@ -39,7 +42,7 @@ function CreateFrame(kind,name,layer,_,level)
  obj.isOption=kind=='CheckButton'
  obj.SetShown=function(self,value) self.shown=value end
  obj.GetChecked=function(self) return self.checked end
- obj.SetPoint=function(self,point,relative,anchor) self.point,self.anchor=point,anchor end
+ obj.SetPoint=function(self,point,relative,anchor) self.point,self.anchor,self.relative=point,anchor,relative end
  obj.SetSize=function(self,w,h) self.width,self.height=w,h end
  obj.GetWidth=function(self) return self.width or 64 end
  obj.GetHeight=function(self) return self.height or 64 end
@@ -322,6 +325,13 @@ setAuto(true)
 assert(db.specMode=='auto' and db.spec=='bm' and left.icon.texture==1293241)
 click('Marksmanship')
 assert(sniper.shown and db.spec=='bm' and db.specMode=='auto')
+function InCombatLockdown() return true end
+event('PLAYER_REGEN_DISABLED'); pending()
+assert(left.icon.texture==1293241 and not sniper.shown,'preview replaced combat HUD')
+assert(options['Arcane Shot'].shown,'combat switched the editor')
+function InCombatLockdown() return false end
+event('PLAYER_REGEN_ENABLED'); pending()
+assert(sniper.shown,'preview did not resume')
 panel.scripts.OnHide(panel)
 assert(not sniper.shown and left.icon.texture==1293241)
 snipe=true
@@ -343,6 +353,22 @@ assert(db.spec=='bm')
 panel.scripts.OnShow(panel)
 setAuto(false)
 click('Marksmanship')
+assert(db.specMode=='bm' and db.spec=='bm','editing changed the manual HUD')
+local mark=options["Hunter's Mark"]
+local bmMark=db.profiles.bm.mark
+mark:SetChecked(false)
+mark.scripts.OnClick(mark)
+assert(db.profiles.mm.mark==false and db.profiles.bm.mark==bmMark)
+assert(not mark:GetChecked(),'disabled Mark switch reverted')
+local offPosition=mark.knob.relative
+click('Beast Mastery')
+assert(mark:GetChecked()==(bmMark~=false),'switch did not load BM value')
+click('Marksmanship')
+assert(not mark:GetChecked() and mark.knob.relative==offPosition,'switch did not restore MM value')
+mark:SetChecked(true)
+mark.scripts.OnClick(mark)
+assert(mark:GetChecked() and mark.knob.relative>offPosition,'enabled switch did not move right')
+click('Use Marksmanship for gameplay')
 assert(db.specMode=='mm' and db.spec=='mm')
 assert(options['Arcane Shot'].shown and options['Sniper Shot cooldown'].shown)
 assert(not options['Summon Hawk'].shown and not options['Auto fallback'])
@@ -351,6 +377,8 @@ for _,b in ipairs(buttons) do
  assert(b.textValue~='Up' and b.textValue~='Down' and b.textValue~='Reset order')
 end
 click('Beast Mastery')
+assert(db.specMode=='mm' and db.spec=='mm','editing changed the manual HUD')
+click('Use Beast Mastery for gameplay')
 assert(db.specMode=='bm' and db.spec=='bm')
 assert(options['Summon Hawk'].shown and options['Hawk timers'].shown)
 assert(not options['Arcane Shot'].shown and not options['Sniper Shot cooldown'].shown)
