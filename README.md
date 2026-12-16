@@ -2,10 +2,10 @@
 
 Forever Next Shot is a Hunter addon for **WoW Forever**. It puts shot cooldowns, missing debuffs, and specialization reminders together in a movable HUD so you can see what’s ready while watching your target.
 
-| Specialization | Left icon | Right icon | Extra timers |
-| --- | --- | --- | --- |
-| Marksmanship | Arcane Shot | Aimed Shot | Sniper Shot below the left icon |
-| Beast Mastery | Summon Hawk or Arcane Shot | Aimed Shot | Remaining time for each active Hawk |
+| Beast Mastery | Marksmanship |
+| :---: | :---: |
+| ![Summon Hawk and Aimed Shot with two Hawk timers](docs/images/beast-mastery.png) | ![Arcane Shot and Aimed Shot with a Sniper Shot timer](docs/images/marksmanship.png) |
+| The two Hawks have **4 s** and **10 s** left. | Sniper Shot is ready in **8 s**. |
 
 With **Arcane Shot with two Hawks** enabled, the Hawk icon switches to Arcane Shot when both Hawks are active and there’s time to fit in a shot before the first Hawk expires. After you fire Arcane Shot, the icon returns to Summon Hawk.
 
@@ -40,9 +40,23 @@ Changes save automatically. The preview pauses during combat so you can keep usi
 
 **Editing profile** selects the settings you’re changing. **Active HUD** shows which profile you’re playing with. You can configure Marksmanship while playing Beast Mastery without switching your live HUD.
 
+**Beast Mastery** — Choose whether to show Summon Hawk and switch to Arcane Shot when two Hawks are active.
+
+![Beast Mastery abilities with Summon Hawk, Aimed Shot, and Arcane Shot with two Hawks enabled](docs/images/beast-mastery-settings.png)
+
+**Marksmanship** — Choose which shots to show and whether to display the Sniper Shot cooldown.
+
+![Abilities panel showing Marksmanship selected for editing while Beast Mastery remains active](docs/images/editing-profile.png)
+
 By default, the addon checks whether you know Summon Hawk or Sniper Shot. If you know both or neither, it keeps the last active profile. To choose manually, turn off **General → Auto-detect specialization**, select the other profile, and click **Use … for gameplay**. Turn auto-detection back on to resume automatic switching.
 
 ## Reading the HUD
+
+Open `/fns` outside combat and switch **Editing profile** to compare the sample timers beneath the two large icons.
+
+In both previews above, the timers below Aimed Shot show **1:23** for Hunter’s Mark and **9 s** for Serpent Sting.
+
+The preview shows both reminder colors so you can see how they fit around the icons. During gameplay, look for **red along the top** for Hunter’s Mark and **green along the bottom** for Serpent Sting when both are missing.
 
 | Indicator | Meaning |
 | --- | --- |
