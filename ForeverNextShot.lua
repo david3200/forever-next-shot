@@ -618,25 +618,18 @@ for _,spot in ipairs(bubbles) do
  t:Hide()
  spot.texture=t
 end
-local lastRed,lastGreen,lastWidth,lastLeftGray,lastRightGray
-local function glow(red,green,leftGray,rightGray)
+-- Reminders belong to the target. Only the shot icons reflect range.
+local lastRed,lastGreen,lastWidth
+local function glow(red,green)
  local width=F:GetHeight()
  local dual=F:GetWidth()>width
- leftGray=leftGray==true
- if not dual then rightGray=leftGray end
- rightGray=rightGray==true
- if red==lastRed and green==lastGreen and width==lastWidth
-    and leftGray==lastLeftGray and rightGray==lastRightGray then return end
+ if red==lastRed and green==lastGreen and width==lastWidth then return end
  lastRed,lastGreen,lastWidth=red,green,width
- lastLeftGray,lastRightGray=leftGray,rightGray
  local round=db.roundIcons
  local radius=width/2
  for _,spot in ipairs(bubbles) do
   local t=spot.texture
   if green then
-   local gray=(spot[1]<0 and leftGray) or (spot[1]>=0 and rightGray)
-   t:SetDesaturated(gray)
-   t:SetAlpha(gray and .45 or 1)
    local size=math.max(3,width*spot[2])
    t:SetSize(size,size)
    t:ClearAllPoints()
@@ -650,24 +643,17 @@ local function glow(red,green,leftGray,rightGray)
    t:Show()
   else t:Hide() end
  end
- -- Split the shared square outline only when the two shots differ in range.
- local split=not round and dual and leftGray~=rightGray
- if round or split then
-  if not glowLayers[2] then glowLayers[2]=glowPair(true); glowLayers[3]=glowPair(true) end
-  if split and not glowLayers[4] then glowLayers[4]=glowPair(false) end
+ if round and not glowLayers[2] then
+  glowLayers[2]=glowPair(true)
+  glowLayers[3]=glowPair(true)
  end
  for index,layers in ipairs(glowLayers) do
-  local active=(not round and index==1) or (round and (index==2 or (index==3 and dual))) or (split and index==4)
-  local rightSide=index==3 or index==4
-  local gray=(rightSide and rightGray) or (not rightSide and leftGray)
+  local active=(not round and index==1) or (round and (index==2 or (index==3 and dual)))
   local left=index==3 and F:GetWidth()-width or 0
   local right=round and left+width or F:GetWidth()
   for i,pair in ipairs(layers) do
    local pad=2+math.max(1,width/48)*i
    local x1,x2=left-pad,right+pad
-   if split then
-    if rightSide then x1=F:GetWidth()/2 else x2=F:GetWidth()/2 end
-   end
    if active and pair.mask then
     pair.mask:ClearAllPoints()
     pair.mask:SetPoint('TOPLEFT',F,'TOPLEFT',left-pad,pad)
@@ -678,9 +664,7 @@ local function glow(red,green,leftGray,rightGray)
      t:ClearAllPoints()
      t:SetPoint('TOPLEFT',F,side==1 and 'TOPLEFT' or 'LEFT',x1,side==1 and pad or 0)
      t:SetPoint('BOTTOMRIGHT',F,side==1 and 'LEFT' or 'BOTTOMLEFT',x2,side==1 and 0 or -pad)
-     if gray then
-      t:SetColorTexture(.55,.55,.55,glowAlpha[i]*.7)
-     elseif red and (side==1 or not green) then
+     if red and (side==1 or not green) then
       t:SetColorTexture(1,.08,.06,glowAlpha[i])
      else
       local p=poison[i]
@@ -916,8 +900,8 @@ local function paintTile(tile,k,preview)
    k,s='arcane',spells.arcane
   end
  end
- tile.outOfRange=not preview and read(C_Spell.IsSpellInRange,s.id,'target')==false
- local blocked=tile.outOfRange or (not preview and read(C_Spell.IsSpellUsable,s.id)==false)
+ local blocked=not preview and (read(C_Spell.IsSpellInRange,s.id,'target')==false
+  or read(C_Spell.IsSpellUsable,s.id)==false)
  tile.icon:SetTexture(read(C_Spell.GetSpellTexture,s.id) or 134400)
  tile.icon:SetDesaturated(delay>0 or blocked)
  tile.swipe(source,delay)
@@ -1255,8 +1239,7 @@ local function updateDisplay()
  local red,green=targetReminders()
  updateBadge()
  local trapReady=updateTrapBadge()
- local left=leftTile:IsShown() and leftTile or rightTile
- glow(red,green,hasTiles and left.outOfRange,hasTiles and rightTile.outOfRange)
+ glow(red,green)
  if hasTiles then return end
  if trapReady or sniperVisible or needsBuff or red or green then
   border:SetAlpha(.25)
@@ -1705,7 +1688,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
  end
  if cmd=='debuffs' then
   if not UnitExists('target') then print('FNS: no target'); return end
-  print('FNS 1.33.2 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none')
+  print('FNS 1.33.3 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none')
   -- Report the existing state even if a subsequent UI refresh fails.
   local record=targets[currentGUID or epoch] or {}
   for _,key in ipairs({'mark','sting'}) do
@@ -1728,7 +1711,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if missing==nil then return 'unknown' end
    return missing and 'missing' or 'active'
   end
-  print('FNS 1.33.2',scanStatus)
+  print('FNS 1.33.3',scanStatus)
   print('Trueshot Aura',status('trueshot',trueshotID,missingTrueshot))
   print('Aspect of the Hawk',status('aspect',aspectID,missingAspect))
   if not enabled('sting') then print('Serpent Sting disabled')
@@ -1739,7 +1722,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  elseif cmd=='why' then
-  print('FNS 1.33.2',work.profile(),table.concat(tiles[work.profile()],' + '))
+  print('FNS 1.33.3',work.profile(),table.concat(tiles[work.profile()],' + '))
   if UnitExists('target') then
    print('Mark',aura('mark') and 'active' or 'missing','Sting',aura('sting') and 'active' or 'missing')
   end

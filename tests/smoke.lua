@@ -26,6 +26,7 @@ function CreateFrame(kind,name,layer,_,level)
  CreateTexture=CreateFrame,CreateFrame=CreateFrame,CreateMaskTexture=CreateFrame,CreateFontString=CreateFrame,CreateAnimationGroup=CreateFrame,CreateAnimation=CreateFrame,
  SetCooldownFromDurationObject=function(self,d) native=d end}
  obj.SetTexture=function(self,value) self.texture=value end
+ obj.SetDesaturated=function(self,value) self.gray=value end
  obj.SetText=function(self,value)
   self.textValue=value
   if type(kind)=='table' and kind.isOption then options[value]=kind end
@@ -43,7 +44,7 @@ function CreateFrame(kind,name,layer,_,level)
  if kind=='Button' then table.insert(buttons,obj) end
  if kind==ForeverNextShotFrame and layer=='BACKGROUND' and level==-1 then
   table.insert(outlines,obj)
-  obj.SetColorTexture=function(self,r,g) self.red=r>g end
+  obj.SetColorTexture=function(self,r,g) self.red=r>g; self.green=g>r end
  end
  if type(name)=='string' then _G[name]=obj end
  return setmetatable(obj,{__index=function(_,k)
@@ -326,4 +327,36 @@ assert(options['Aimed Shot'].shown and options['Show Mark and Sting timers'].sho
 setAuto(true)
 assert(db.specMode=='auto' and db.spec=='bm')
 panel.scripts.OnHide(panel)
+-- Shot range affects individual icons, never the shared target reminders.
+C_Texture={GetAtlasInfo=noop}
+C_SpellBook.IsSpellKnown=function(id)
+ return id==14287 or id==20904 or id==1293241 or id==14325 or id==25295
+end
+local blocked=20904
+C_Spell.IsSpellInRange=function(id) return id~=blocked end
+C_UnitAuras.GetAuraDataByIndex=empty
+db.roundIcons=true
+event('SPELLS_CHANGED'); pending()
+for _,spec in ipairs({'mm','bm'}) do
+ SlashCmdList.FOREVERNEXTSHOT(spec)
+ for _,id in ipairs({20904,left.icon.texture}) do
+  blocked=id
+  event('SPELL_RANGE_CHECK_UPDATE'); pending()
+  assert(left.icon.gray==(blocked~=20904) and right.icon.gray==(blocked==20904))
+  for _,i in ipairs({3,5}) do
+   assert(outlines[i].shown and outlines[i].red,'missing Mark glow on '..spec)
+   assert(outlines[i+1].shown and outlines[i+1].green,'missing Sting glow on '..spec)
+  end
+  C_UnitAuras.GetAuraDataByIndex=function(_,index,filter)
+   if index==1 and filter=='HARMFUL' then return {spellId=14325,expirationTime=t+120} end
+  end
+  event('UNIT_AURA','target',{isFullUpdate=true}); pending()
+  for i=3,6 do assert(outlines[i].shown and outlines[i].green,'Sting-only glow on '..spec) end
+  C_UnitAuras.GetAuraDataByIndex=empty
+  event('UNIT_AURA','target',{isFullUpdate=true}); pending()
+ end
+end
+db.roundIcons=false
+event('SPELL_UPDATE_COOLDOWN'); pending()
+assert(outlines[1].red and outlines[2].green,'square reminders lost color')
 print('Forever Next Shot smoke tests passed')
