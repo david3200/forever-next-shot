@@ -1,0 +1,91 @@
+# Forever Next Shot
+
+Forever Next Shot is a Hunter addon for **WoW Forever**. It puts shot cooldowns, missing debuffs, and specialization reminders together in a movable HUD so you can see what’s ready while watching your target.
+
+| Specialization | Left icon | Right icon | Extra timers |
+| --- | --- | --- | --- |
+| Marksmanship | Arcane Shot | Aimed Shot | Sniper Shot below the left icon |
+| Beast Mastery | Summon Hawk or Arcane Shot | Aimed Shot | Remaining time for each active Hawk |
+
+With **Arcane Shot with two Hawks** enabled, the Hawk icon switches to Arcane Shot when both Hawks are active and there’s time to fit in a shot before the first Hawk expires. After you fire Arcane Shot, the icon returns to Summon Hawk.
+
+## Installation
+
+1. Download the repository ZIP and extract it.
+2. Rename the folder containing `ForeverNextShot.toc` to `ForeverNextShot`.
+3. Copy that folder into `World of Warcraft\_forever_\Interface\AddOns\`.
+4. Start the game and enable **Forever Next Shot** in the AddOns menu. Log in on a Hunter.
+
+Check that the files sit directly inside the addon folder. The required libraries are included.
+
+```text
+AddOns/
+└── ForeverNextShot/
+    ├── ForeverNextShot.toc
+    ├── ForeverNextShot.lua
+    ├── StingBubble.tga
+    └── Libs/
+```
+
+## First setup
+
+1. Type **`/fns`** or click the minimap button to open settings outside combat.
+2. Drag the HUD preview into position. Drag its corner to resize it, or use the slider under **Appearance**.
+3. Choose **Lock HUD position** under **General** to prevent accidental movement after you close settings.
+4. Close settings and select a living hostile target to see the live HUD.
+
+Changes save automatically. The preview pauses during combat so you can keep using the live HUD.
+
+### Editing a specialization
+
+**Editing profile** selects the settings you’re changing. **Active HUD** shows which profile you’re playing with. You can configure Marksmanship while playing Beast Mastery without switching your live HUD.
+
+By default, the addon checks whether you know Summon Hawk or Sniper Shot. If you know both or neither, it keeps the last active profile. To choose manually, turn off **General → Auto-detect specialization**, select the other profile, and click **Use … for gameplay**. Turn auto-detection back on to resume automatic switching.
+
+## Reading the HUD
+
+| Indicator | Meaning |
+| --- | --- |
+| Red glow | The addon thinks your target is missing Hunter’s Mark. |
+| Green glow with bubbles | The addon thinks your target is missing your Serpent Sting. |
+| Gray icon with a countdown | The ability is on cooldown. |
+| Dim gray icon without a countdown | The ability may be out of range or unusable. |
+| Mark and Sting timers | Estimated or reported time remaining on your target. |
+| Buff reminders | Trueshot Aura or Aspect of the Hawk needs attention. |
+
+Under **Cooldowns**, choose which ready abilities and items to show, including Bestial Wrath, Rapid Fire, on-use trinkets, and traps. Under **Auras**, you can turn off either debuff reminder independently or hide the timers while keeping the glows.
+
+## Slash commands
+
+| Command | Action |
+| --- | --- |
+| `/fns` or `/fns settings` | Open or close settings. |
+| `/fns mm` or `/fns bm` | Switch the active HUD manually and disable auto-detection. |
+| `/fns move` | Enter or leave positioning mode outside combat. |
+| `/fns lock` or `/fns unlock` | Lock or unlock the HUD position. |
+| `/fns size 64` | Set the icon size. Valid sizes range from 24 to 200. |
+| `/fns labels` | Toggle shot names below the icons. |
+| `/fns combat` | Toggle combat-only visibility. |
+| `/fns minimap` | Toggle the minimap button. |
+| `/fns hm` or `/fns ss` | Toggle the Hunter’s Mark or Serpent Sting reminder. |
+| `/fns reset` | Restore the default HUD position and clear tracked timers. Saved preferences stay intact. |
+
+## Troubleshooting
+
+**Why can’t I see the HUD?**
+
+Check that you’re on a Hunter with a living, attackable target. To see the HUD before pulling, enable **General → Show outside combat**. If the HUD is off-screen, use `/fns reset`.
+
+**Why does a debuff look missing after I switch targets?**
+
+When the game hides aura data, the addon estimates durations from successful casts. It can restore those estimates when you return to a target if the game exposes a stable target ID. If the ID is hidden, the addon can’t reliably match the target to its previous timers. Use `/fns debuffs` to inspect the current estimates.
+
+**Why do I see two sets of Hawk timers?**
+
+In the Beast Mastery profile, **Appearance → Hawk timers** controls the addon’s timers. **Hide Blizzard Hawk row** controls the game’s summon display separately. If the game protects that display during combat, the addon waits until combat ends to hide it.
+
+When reporting a problem, include your specialization, what happened, and the output of `/fns why`. For buff or cooldown issues, include `/fns buffs` or `/fns cds` as well.
+
+## Credits
+
+Forever Next Shot bundles LibStub, CallbackHandler-1.0, LibDataBroker-1.1, and LibDBIcon-1.0. See the [library credits and license information](Libs/README.md).

@@ -387,6 +387,35 @@ setAuto(true)
 assert(db.specMode=='auto' and db.spec=='bm')
 panel.scripts.OnHide(panel)
 -- Shot range affects individual icons, never the shared target reminders.
+do
+ local protected=false
+ TotemFrame=CreateFrame('Frame')
+ function TotemFrame:IsProtected() return protected end
+ function TotemFrame:HookScript(event,fn) self.scripts[event]=fn end
+ function TotemFrame:Show()
+  self.shown=true
+  if self.scripts.OnShow then self.scripts.OnShow(self) end
+ end
+ local hide=options['Hide Blizzard Hawk row']
+ db.profiles.bm.hawkCount=false
+ hide:SetChecked(true)
+ hide.scripts.OnClick(hide)
+ assert(not TotemFrame.shown,'Blizzard row depends on addon timers')
+ function InCombatLockdown() return true end
+ TotemFrame:Show()
+ assert(not TotemFrame.shown,'summoning in combat revealed the row')
+ protected=true
+ TotemFrame:Show()
+ assert(TotemFrame.shown,'protected row modified during combat')
+ function InCombatLockdown() return false end
+ event('PLAYER_REGEN_ENABLED'); pending()
+ assert(not TotemFrame.shown,'protected row still visible after combat')
+ db.profiles.bm.hawkCount=nil
+ hide:SetChecked(false)
+ hide.scripts.OnClick(hide)
+ assert(TotemFrame.shown,'Blizzard row not restored')
+ TotemFrame=nil
+end
 C_Texture={GetAtlasInfo=noop}
 C_SpellBook.IsSpellKnown=function(id)
  return id==14287 or id==20904 or id==1293241 or id==14325 or id==25295

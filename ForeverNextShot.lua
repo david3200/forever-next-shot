@@ -778,19 +778,26 @@ local leftTile=reminderTile('LEFT')
 local rightTile=reminderTile('RIGHT')
 -- Never reparent, move or fade Blizzard buttons. Restore only a row we hid.
 local hiddenRow,hookedRow,hawkStatus
+local function rowLocked(row)
+ return InCombatLockdown() and (not row.IsProtected or row:IsProtected())
+end
 local function syncHawks()
- local want=db.spec=='bm' and db.profiles.bm.hawk~=false and db.profiles.bm.hawkCount~=false
-            and db.profiles.bm.hideBlizzardRow==true
+ local want=db.spec=='bm' and db.profiles.bm.hideBlizzardRow==true
  if not want and not hiddenRow then hawkStatus='unchanged'; return end
- if InCombatLockdown() then hawkStatus='deferred until combat ends'; return end
  local row=TotemFrame or (PlayerFrame and PlayerFrame.TotemFrame)
  if hiddenRow and (not want or hiddenRow~=row) then
+  if rowLocked(hiddenRow) then hawkStatus='restore after combat'; return end
   local old=hiddenRow
   hiddenRow=nil
-  old:Show()
+  if not old:IsShown() then old:Show() end
  end
  if not want then hawkStatus='unchanged'; return end
  if not row then hawkStatus='unavailable'; return end
+ -- Blizzard may show the row again on every summon, including in combat.
+ if rowLocked(row) then
+  hawkStatus=row:IsShown() and 'protected until combat ends' or 'hidden'
+  return
+ end
  if hookedRow~=row then
   row:HookScript('OnShow',syncHawks)
   hookedRow=row
