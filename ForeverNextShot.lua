@@ -54,11 +54,12 @@ local function targetKey()
  currentGUID=guid
  return guid
 end
--- Restricted aura queries can fail before returning a value. In combat use
--- cast timers and readable event data unless the client explicitly allows scans.
+-- Aura restrictions can outlast combat lockdown. Check before any scan.
 function work.canScan()
- if not InCombatLockdown() then return true end
- return C_Secrets and C_Secrets.ShouldAurasBeSecret and read(C_Secrets.ShouldAurasBeSecret)==false
+ if C_Secrets and C_Secrets.ShouldAurasBeSecret then
+  return read(C_Secrets.ShouldAurasBeSecret)==false
+ end
+ return not InCombatLockdown()
 end
 -- Ascending rank order. Keep all ranks indexed for downranked casts and auras.
 local registry={
@@ -121,8 +122,7 @@ local function scanBuffs()
  scanStatus='limited scan (last known or estimated)'
  if not C_UnitAuras or not work.canScan() then return end
  -- A direct hit is conclusive. A miss may be a lower rank from another hunter.
- if C_UnitAuras.GetPlayerAuraBySpellID and not InCombatLockdown()
-    and not (C_Secrets and C_Secrets.ShouldAurasBeSecret and C_Secrets.ShouldAurasBeSecret()) then
+ if C_UnitAuras.GetPlayerAuraBySpellID and not InCombatLockdown() then
   local function present(key)
    for _,id in ipairs(registry[key]) do
     local a=read(C_UnitAuras.GetPlayerAuraBySpellID,id)
@@ -571,9 +571,22 @@ local function offCooldown(start,duration)
  return public(start) and public(duration) and type(start)=='number' and type(duration)=='number'
   and (duration==0 or start+duration<=now())
 end
+-- Badges advertise personal readiness. Match both timestamps when an
+-- item or older spell API does not explicitly identify the global cooldown.
+local function matchesGCD(start,duration)
+ if not public(start) or not public(duration) or type(start)~='number'
+  or type(duration)~='number' or duration<=0 or start+duration<=now() then return false end
+ local gcd=read(C_Spell.GetSpellCooldown,61304)
+ return gcd and public(gcd.startTime) and public(gcd.duration)
+  and gcd.startTime==start and gcd.duration==duration
+end
 local function spellStatus(cd)
  if not cd then return false,'cooldown unavailable' end
  if public(cd.isEnabled) and (cd.isEnabled==false or cd.isEnabled==0) then return false,'inactive' end
+ if public(cd.isOnGCD) and cd.isOnGCD==true then return true,'global cooldown' end
+ if (not public(cd.isOnGCD) or cd.isOnGCD==nil) and matchesGCD(cd.startTime,cd.duration) then
+  return true,'global cooldown'
+ end
  -- Combat can hide both timestamps while leaving the cooldown state public.
  if public(cd.isActive) and type(cd.isActive)=='boolean' then
   return not cd.isActive,cd.isActive and 'on cooldown' or 'ready'
@@ -597,7 +610,7 @@ local function trinketIcon(slot)
  if not GetInventoryItemCooldown then return end
  local start,duration,active=GetInventoryItemCooldown('player',slot)
  if not public(active) or (active~=1 and active~=true) then return end
- if not offCooldown(start,duration) then return end
+ if not offCooldown(start,duration) and not matchesGCD(start,duration) then return end
  local usable=C_Item and C_Item.IsUsableItem or IsUsableItem
  if usable and read(usable,id)~=true then return end
  return read(GetInventoryItemTexture,'player',slot)
@@ -759,6 +772,41 @@ local function syncMini()
 end
 local tiles={mm={'arcane','aimed'},bm={'hawk','aimed'}}
 -- Both profiles use the same pair of independently timed tiles.
+function work.addPool(slot,mask)
+ local pool=slot:CreateTexture(nil,'ARTWORK',nil,1)
+ pool:SetTexture('Interface/AddOns/ForeverNextShot/ManaPool')
+ pool:SetAllPoints(slot.icon)
+ if mask then pool:AddMaskTexture(mask) else shapeTexture(slot,pool) end
+ pool:Hide()
+ slot.pool=pool
+end
+
+-- Range takes priority. Only an explicit power failure gets the blue pool.
+function work.paintShot(slot,id,delay,preview)
+ local outside=not preview and read(C_Spell.IsSpellInRange,id,'target')==false
+ local mana,blocked=false,outside
+ if not preview and not outside and C_Spell.IsSpellUsable then
+  local usable,lowPower=C_Spell.IsSpellUsable(id)
+  mana=public(lowPower) and lowPower==true
+  blocked=mana or (public(usable) and usable==false)
+ end
+ local icon=slot.icon
+ icon:SetTexture(read(C_Spell.GetSpellTexture,id) or 134400)
+ if icon.SetDesaturation then
+  icon:SetDesaturation((outside or mana) and 1 or delay>0 and .5 or 0)
+ else
+  icon:SetDesaturated(outside or mana)
+ end
+ slot.pool:SetShown(mana)
+ if mana then
+  icon:SetVertexColor(.14,.65,1)
+ else
+  local brightness=outside and .85 or blocked and .5 or delay>0 and .82 or 1
+  icon:SetVertexColor(brightness,brightness,brightness)
+ end
+ return blocked
+end
+
 local function reminderTile(side)
  local tile=CreateFrame('Frame',nil,F)
  tile:SetPoint(side,F,side,0,0)
@@ -768,6 +816,7 @@ local function reminderTile(side)
  shapeTexture(tile,tile.icon)
  tile.ring=portraitRing(tile)
  tile.icon:SetTexCoord(.07,.93,.07,.93)
+ work.addPool(tile)
  tile.swipe,tile.timer=cooldownOverlay(tile)
  tile.name=tile:CreateFontString(nil,'OVERLAY','GameFontNormalSmall')
  tile.name:SetPoint('TOP',tile,'BOTTOM',0,-3)
@@ -863,7 +912,6 @@ local function layoutTiles(slots)
 
  leftTile.timer:SetScale(scale)
  rightTile.timer:SetScale(scale)
- lastWidth=nil
 end
 -- Keep the two most recent successful summons as a fallback when the
 -- client cannot identify the native slots. Arcane never consumes a Hawk.
@@ -948,14 +996,8 @@ local function paintTile(tile,k,preview)
    k,s='arcane',spells.arcane
   end
  end
- local blocked=not preview and (read(C_Spell.IsSpellInRange,s.id,'target')==false
-  or read(C_Spell.IsSpellUsable,s.id)==false)
- tile.icon:SetTexture(read(C_Spell.GetSpellTexture,s.id) or 134400)
- tile.icon:SetDesaturated(delay>0 or blocked)
+ work.paintShot(tile,s.id,delay,preview)
  tile.swipe(source,delay)
- -- Keep the icon opaque so the aura glow cannot tint gray pixels.
- local brightness=delay>0 and .9 or (blocked and .75 or 1)
- tile.icon:SetVertexColor(brightness,brightness,brightness)
  work.countdown(tile.timer,delay<math.huge and delay or 0,1)
  tile.name:SetText(db.labels and not preview and (k=='hawk' and 'Hawk' or k=='arcane' and 'Arcane' or 'Aimed') or '')
  tile:Show()
@@ -1073,6 +1115,7 @@ local function portraitRow(parent,single)
   text:SetPoint('TOP',slot,'BOTTOM',0,5)
   text:SetShadowOffset(1,-1)
   slot.icon,slot.text=icon,text
+  if single then work.addPool(slot,mask) end
   row.slots[i]=slot
  end
  return row
@@ -1108,9 +1151,7 @@ local function paintSniper(preview)
  local slot=sniperRow.slots[1]
  local id=spells.sniper.id
  local delay=preview and 0 or cooldown('sniper')
- local blocked=not preview and (read(C_Spell.IsSpellInRange,id,'target')==false or read(C_Spell.IsSpellUsable,id)==false)
- slot.icon:SetTexture(read(C_Spell.GetSpellTexture,id) or 134400)
- slot.icon:SetDesaturated(blocked or delay>0)
+ local blocked=work.paintShot(slot,id,delay,preview)
  slot.paint('sniper',delay)
  if preview then
   slot.text:SetTextColor(1,1,1)
@@ -1323,13 +1364,24 @@ function work.queue()
  work.queued=true
  C_Timer.After(0,work.flush)
 end
+work.sent={}
 F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
  -- Both cast events are registered for the player only. SENT includes a
  -- target name before the cast GUID. Never count a request as a success.
  if event=='UNIT_SPELLCAST_SENT' then
-  work.sent=nil
+  -- Requests can overlap across target swaps. Retire unconfirmed casts
+  -- on subsequent sends so failed requests don't accumulate.
+  local time=now()
+  for guid,request in pairs(work.sent) do
+   if time-request.time>30 then work.sent[guid]=nil end
+  end
   if public(id) and id and public(sentID) and sentID then
-   work.sent={guid=id,id=sentID,epoch=epoch}
+   local request={id=sentID,epoch=epoch,time=time}
+   work.sent[id]=request
+   local spell=byID[sentID]
+   if spell=='sting' or spell=='mark' then
+    request.target=targetKey()
+   end
   end
   return
  end
@@ -1376,10 +1428,9 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
  elseif event=='UNIT_AURA' and public(unit) and unit=='target' then
   applyDebuffs(cast)
  elseif event=='UNIT_SPELLCAST_SUCCEEDED' then
-  local sent=work.sent
-  local matched=sent and public(cast) and cast==sent.guid
-  if matched then work.sent=nil end
-  if not public(id) or not id or id==0 then id=matched and sent.id or nil end
+  local sent=public(cast) and work.sent[cast]
+  if sent then work.sent[cast]=nil end
+  if not public(id) or not id or id==0 then id=sent and sent.id or nil end
   if not id then
    work.lastCast='unidentified'
    wipe(work.auras)
@@ -1393,8 +1444,15 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   local s=spells[k]
   if s then
    if k=='sting' or k=='mark' then
-    if matched and sent.epoch~=epoch then return end
-    local key=targetKey()
+    local key
+    if sent and sent.epoch~=epoch then
+     -- A late success belongs to the original target. Anonymous keys
+     -- only identify a target until the next switch.
+     if not sent.target or sent.target==sent.epoch then return end
+     key=sent.target
+    else
+     key=targetKey()
+    end
     targets[key]=targets[key] or {}
     work.auras[k]=nil
     targets[key][k]=now()+s[3]

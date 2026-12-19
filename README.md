@@ -24,6 +24,7 @@ AddOns/
     ├── ForeverNextShot.toc
     ├── ForeverNextShot.lua
     ├── StingBubble.tga
+    ├── ManaPool.tga
     └── Libs/
 ```
 
@@ -62,8 +63,9 @@ The preview shows both reminder colors so you can see how they fit around the ic
 | --- | --- |
 | Red glow | The addon thinks your target is missing Hunter’s Mark. |
 | Green glow with bubbles | The addon thinks your target is missing your Serpent Sting. |
-| Gray icon with a countdown | The ability is on cooldown. |
-| Dim gray icon without a countdown | The ability may be out of range or unusable. |
+| Muted shot colors with a countdown | The shot is on cooldown. |
+| Grayscale shot | You’re too close or too far away. This takes priority over low mana. |
+| Blue shot with a wave at the bottom | You need more mana for this shot. The wave stays at a fixed height. |
 | Mark and Sting timers | Estimated or reported time remaining on your target. |
 | Buff reminders | Trueshot Aura or Aspect of the Hawk needs attention. |
 

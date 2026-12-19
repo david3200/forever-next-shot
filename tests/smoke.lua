@@ -30,8 +30,9 @@ function CreateFrame(kind,name,layer,_,level)
  end
  obj.SetTexture=function(self,value)
   self.texture=value
-  if type(kind)=='table' and kind.anchor=='TOPLEFT' then kind.badgeTexture=value end
+  if type(kind)=='table' and kind.anchor then kind.badgeTexture=value end
  end
+ obj.SetDesaturation=function(self,value) self.saturationLoss=value; self.gray=value==1 end
  obj.SetDesaturated=function(self,value) self.gray=value end
  obj.SetText=function(self,value)
   self.textValue=value
@@ -227,6 +228,33 @@ assert(outlines[1].red,'secret GUID reused across targets')
 t=t+16
 switchTarget('combat-A')
 assert(outlines[1].shown and not outlines[1].red,'Sting expired while away from A')
+event('UNIT_SPELLCAST_SENT','player','SECRET','lateA',25295)
+switchTarget('combat-B')
+event('UNIT_SPELLCAST_SUCCEEDED','player','lateA','SECRET')
+switchTarget('combat-A')
+assert(not outlines[1].shown,'lost Sting confirmed after switching away')
+switchTarget('combat-B')
+event('UNIT_SPELLCAST_SUCCEEDED','player','markB',14325); pending()
+assert(outlines[1].shown and not outlines[1].red,'late Sting leaked to B')
+t=t+16
+switchTarget('combat-A')
+assert(outlines[1].shown and not outlines[1].red,'late Sting failed to expire')
+switchTarget('combat-C')
+event('UNIT_SPELLCAST_SENT','player','SECRET','lateMark',14325)
+switchTarget('combat-D')
+event('UNIT_SPELLCAST_SENT','player','SECRET','nextSting',25295)
+event('UNIT_SPELLCAST_SUCCEEDED','player','lateMark','SECRET'); pending()
+assert(outlines[1].red,'late Mark leaked to D')
+event('UNIT_SPELLCAST_SUCCEEDED','player','nextSting','SECRET'); pending()
+assert(outlines[2].red,'lost D Sting after late Mark')
+t=t+7
+switchTarget('combat-C')
+assert(outlines[1].shown and not outlines[1].red,'lost Mark after overlapping casts')
+messages={}
+print=function(...) messages[#messages+1]={...} end
+SlashCmdList.FOREVERNEXTSHOT('debuffs')
+print=output
+assert(messages[2][5]=='113.0s','Mark countdown restarted on return')
 switchTarget('SECRET')
 
 -- A combat delta may be the only readable evidence of an application.
@@ -273,10 +301,12 @@ end
 assert(left.icon.texture==14287 and right.icon.texture==20904 and f.width==132)
 assert(sniper.shown and sniper.anchor=='BOTTOMLEFT')
 local slot=sniper.slots[1]
+assert(slot.icon.saturationLoss==.5 and not slot.pool.shown)
 assert(slot.icon.texture==1310786 and slot.text.textValue=='15')
 t=t+1.1; timers[#timers].fn()
 assert(slot.text.textValue=='14')
 t=finish; event('SPELL_UPDATE_COOLDOWN'); pending()
+assert(slot.icon.saturationLoss==0)
 assert(slot.text.textValue=='Ready')
 assert(not ForeverNextShotDB.profiles.mm.order and not ForeverNextShotDB.profiles.mm.auto)
 SlashCmdList.FOREVERNEXTSHOT('toggle arcane')
@@ -295,6 +325,7 @@ assert(not sniper.shown and left.shown and not right.shown)
 local panel=ForeverNextShotSettings
 panel.scripts.OnShow(panel)
 assert(left.shown and right.shown and sniper.shown)
+assert(slot.icon.saturationLoss==0 and not slot.pool.shown)
 assert(slot.icon.texture==1310786 and slot.text.textValue=='8')
 SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
 assert(not sniper.shown)
@@ -431,6 +462,16 @@ for _,spec in ipairs({'mm','bm'}) do
   blocked=id
   event('SPELL_RANGE_CHECK_UPDATE'); pending()
   assert(left.icon.gray==(blocked~=20904) and right.icon.gray==(blocked==20904))
+  assert(not left.pool.shown and not right.pool.shown)
+  local usable=C_Spell.IsSpellUsable
+  C_Spell.IsSpellUsable=function() return false,true end
+  event('SPELL_UPDATE_USABLE'); pending()
+  assert(left.icon.gray and right.icon.gray)
+  assert(left.pool.shown==(blocked==20904) and right.pool.shown==(blocked~=20904))
+  C_Spell.IsSpellUsable=function() return false,false end
+  event('SPELL_UPDATE_USABLE'); pending()
+  assert(not left.pool.shown and not right.pool.shown)
+  C_Spell.IsSpellUsable=usable
   for _,i in ipairs({3,5}) do
    assert(outlines[i].shown and outlines[i].red,'missing Mark glow on '..spec)
    assert(outlines[i+1].shown and outlines[i+1].green,'missing Sting glow on '..spec)
@@ -469,8 +510,20 @@ for _,id in ipairs({1299346,1299348,19506,20905,20906}) do
  event('UNIT_AURA','player',{addedAuras={{spellId=rank,auraInstanceID=777}}}); pending()
  assert(not buff.shown)
 end
-function InCombatLockdown() return true end
 C_Secrets.ShouldAurasBeSecret=function() return true end
+-- Aura access may be restricted before lockdown begins.
+do
+ assert(not InCombatLockdown())
+ local indexed,direct=C_UnitAuras.GetAuraDataByIndex,C_UnitAuras.GetPlayerAuraBySpellID
+ local function restricted() error('secret aura query outside lockdown') end
+ C_UnitAuras.GetAuraDataByIndex=restricted
+ C_UnitAuras.GetPlayerAuraBySpellID=restricted
+ event('UNIT_AURA','player',{isFullUpdate=true}); pending()
+ assert(not buff.shown)
+ C_UnitAuras.GetAuraDataByIndex=indexed
+ C_UnitAuras.GetPlayerAuraBySpellID=direct
+end
+function InCombatLockdown() return true end
 event('PLAYER_REGEN_DISABLED'); pending()
 event('UNIT_AURA','player',{removedAuraInstanceIDs={778}}); pending()
 assert(not buff.shown)
@@ -478,4 +531,45 @@ event('UNIT_AURA','player',{removedAuraInstanceIDs={777}}); pending()
 assert(buff.shown and buff.badgeTexture==rank,'Trueshot removal in combat')
 event('UNIT_AURA','player',{addedAuras={{spellId=rank,auraInstanceID=779}}}); pending()
 assert(not buff.shown)
+-- Attacks must not interrupt the two-second readiness rotation.
+local burst,trap
+for _,frame in ipairs(frames) do
+ if frame.anchor=='TOPRIGHT' and frame.point=='TOPLEFT' then burst=frame end
+ if frame.anchor=='BOTTOMRIGHT' and frame.point=='BOTTOMLEFT' then trap=frame end
+end
+local gcd,real=0,false
+C_SpellBook.IsSpellKnown=function(id) return id==19574 or id==3045 or id==1499 or id==20904 end
+C_Spell.GetSpellCooldown=function(id)
+ if id==61304 then return {startTime=t,duration=gcd} end
+ if id==19574 or id==3045 or id==1499 then
+  if real then return {isActive=true,startTime=t,duration=30} end
+  if id==19574 then return {isActive=gcd>0,isOnGCD=gcd>0,startTime='SECRET',duration='SECRET'} end
+  return {isActive=gcd>0,startTime=t,duration=gcd}
+ end
+ return {isActive=false}
+end
+function GetInventoryItemID(_,slot) if slot==13 then return 123 end end
+function GetItemSpell() return 'Use' end
+function GetInventoryItemTexture() return 456 end
+function GetInventoryItemCooldown() return t,real and 60 or gcd,1 end
+function InCombatLockdown() return false end
+event('SPELLS_CHANGED'); pending()
+assert(burst.shown and burst.badgeTexture==19574 and trap.shown,'initial readiness')
+function InCombatLockdown() return true end
+gcd=1.5
+for _,icon in ipairs({19574,3045,456}) do
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(burst.shown and burst.badgeTexture==icon and trap.shown,'GCD interrupted badge '..icon)
+ t=t+2.1
+end
+real=true
+event('SPELL_UPDATE_COOLDOWN'); pending()
+assert(not burst.shown and not trap.shown,'real cooldown ignored during GCD')
+function GetInventoryItemCooldown() return t-.25,gcd,1 end
+event('SPELL_UPDATE_COOLDOWN'); pending()
+assert(not burst.shown,'unrelated short trinket cooldown treated as GCD')
+real=false
+gcd=0
+event('SPELL_UPDATE_COOLDOWN'); pending()
+assert(burst.shown and trap.shown,'badges did not return after cooldown')
 print('Forever Next Shot smoke tests passed')
