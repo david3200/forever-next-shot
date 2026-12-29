@@ -39,7 +39,7 @@ Changes save automatically. The preview pauses during combat so you can keep usi
 
 ### Editing a specialization
 
-**Editing profile** selects the settings you’re changing. **Active HUD** shows which profile you’re playing with. You can configure Marksmanship while playing Beast Mastery without switching your live HUD.
+**Editing profile** selects the settings you’re changing. **Active HUD** shows which profile you’re playing with. In the first screenshot, you’re editing Beast Mastery while Marksmanship stays active.
 
 **Beast Mastery** — Choose whether to show Summon Hawk and switch to Arcane Shot when two Hawks are active.
 
@@ -47,7 +47,7 @@ Changes save automatically. The preview pauses during combat so you can keep usi
 
 **Marksmanship** — Choose which shots to show and whether to display the Sniper Shot cooldown.
 
-![Abilities panel showing Marksmanship selected for editing while Beast Mastery remains active](docs/images/editing-profile.png)
+![Marksmanship abilities with Arcane Shot, Aimed Shot, and the Sniper Shot cooldown enabled](docs/images/editing-profile.png)
 
 By default, the addon checks whether you know Summon Hawk or Sniper Shot. If you know both or neither, it keeps the last active profile. To choose manually, turn off **General → Auto-detect specialization**, select the other profile, and click **Use … for gameplay**. Turn auto-detection back on to resume automatic switching.
 
