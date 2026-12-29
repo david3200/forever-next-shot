@@ -18,16 +18,14 @@ function securecallfunction(fn,...) return fn(...) end
 local outlines={}
 local frames,buttons,autoSpec={},{}
 local options={}
-function CreateFrame(kind,name,layer,_,level)
+function CreateFrame(kind,name,layer,template,level)
  local obj={GetParent=function() return kind end,shown=true,scripts={},SetScript=function(self,key,fn) self.scripts[key]=fn end,
  Show=function(self) self.shown=true end,Hide=function(self) self.shown=false end,
  IsShown=function(self) return self.shown end,IsVisible=function(self) return self.shown end,
  GetVertexColor=function() return 1,1,1 end,GetCenter=function() return 0,0 end,
  CreateTexture=CreateFrame,CreateFrame=CreateFrame,CreateMaskTexture=CreateFrame,CreateFontString=CreateFrame,CreateAnimationGroup=CreateFrame,CreateAnimation=CreateFrame,
  SetCooldownFromDurationObject=function(self,d) native=d end}
- if type(kind)=='table' and kind.isOption and layer=='OVERLAY' and name==nil then
-  kind.knob=obj
- end
+ obj.template,obj.parent=template,layer
  obj.SetTexture=function(self,value)
   self.texture=value
   if type(kind)=='table' and kind.anchor then kind.badgeTexture=value end
@@ -36,6 +34,9 @@ function CreateFrame(kind,name,layer,_,level)
  obj.SetDesaturated=function(self,value) self.gray=value end
  obj.SetText=function(self,value)
   self.textValue=value
+  if type(kind)=='table' and kind.parent and type(kind.parent)=='table' and kind.parent.template=='InsetFrameTemplate' then
+   kind.caption=value
+  end
   if type(kind)=='table' and kind.isOption then options[value]=kind end
   if value=='Auto-detect specialization' then autoSpec=kind end
  end
@@ -270,6 +271,33 @@ assert(not outlines[1].shown,'delta-only player Sting')
 event('UNIT_AURA','target',{removedAuraInstanceIDs={91,93}}); pending()
 assert(outlines[1].red and not outlines[2].red,'delta-only removal')
 
+-- Aura first, then success, with and without a readable SENT event.
+event('UNIT_SPELLCAST_SENT','player','SECRET','earlyMark',14325)
+event('UNIT_AURA','target',{addedAuras={
+ {spellId=14325,auraInstanceID=95,expirationTime=t+108},
+ {spellId=25295,auraInstanceID=96,sourceUnit='player',expirationTime=t+13},
+}})
+event('UNIT_SPELLCAST_SUCCEEDED','player','earlyMark',14325)
+event('UNIT_SPELLCAST_SUCCEEDED','player','earlySting',25295); pending()
+messages={}
+print=function(...) messages[#messages+1]={...} end
+SlashCmdList.FOREVERNEXTSHOT('debuffs')
+print=output
+assert(messages[2][5]=='108.0s' and messages[3][5]=='13.0s','success replaced aura expiry')
+event('UNIT_AURA','target',{removedAuraInstanceIDs={95,96}}); pending()
+assert(outlines[1].shown and outlines[1].red and not outlines[2].red,'success lost removal IDs')
+
+event('UNIT_AURA','target',{addedAuras={
+ {spellId=25295,auraInstanceID=97,sourceUnit='player',expirationTime=t+3},
+}})
+t=t+2
+event('UNIT_SPELLCAST_SENT','player','SECRET','refresh',25295)
+event('UNIT_SPELLCAST_SUCCEEDED','player','refresh',25295)
+t=t+2
+event('SPELL_UPDATE_COOLDOWN'); pending()
+assert(outlines[2].red,'old aura prevented a fresh Sting estimate')
+switchTarget('SECRET')
+
 C_Secrets.ShouldAurasBeSecret=function() return false end
 C_UnitAuras.GetAuraDataByIndex=function(_,index,filter)
  if filter=='HARMFUL' and index==1 then
@@ -278,8 +306,49 @@ C_UnitAuras.GetAuraDataByIndex=function(_,index,filter)
 end
 event('UNIT_AURA','target',{isFullUpdate=true}); pending()
 assert(outlines[1].red and outlines[2].red,'unfiltered player Sting')
+do
+ local visible=false
+ C_Secrets.ShouldAurasBeSecret=function() return not visible end
+ C_UnitAuras.GetAuraDataByIndex=function(unit,i)
+  assert(visible,'restricted retarget scan')
+  if unit=='target' and i==1 then return {spellId=14325,expirationTime=t+80,auraInstanceID=101} end
+  if unit=='target' and i==2 then return {spellId=25295,sourceUnit='player',expirationTime=t+10,auraInstanceID=102} end
+ end
+ switchTarget('kite-A')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','kiteMark',14325); pending()
+ switchTarget('kite-B')
+ local first=#timers+1
+ switchTarget('kite-A')
+ local retry=timers[first]
+ assert(retry and retry.delay<=.51,'no prompt retarget retry')
+ visible=true
+ t=t+retry.delay
+ retry.fn(); pending()
+ assert(not outlines[1].shown,'missed Sting after delayed retarget')
+ event('UNIT_AURA','target',{removedAuraInstanceIDs={101,102}})
+ visible=false
+ pending()
+ assert(outlines[1].red and not outlines[2].red,'retry missed confirmed Mark ID')
+ visible=true
+ event('SPELL_RANGE_CHECK_UPDATE'); pending()
+ assert(not outlines[1].shown,'range change did not rescan')
+ C_Secrets.ShouldAurasBeSecret=function() return false end
+end
 -- Check the actual tile textures, order and lower portrait across profiles.
 function InCombatLockdown() return false end
+target=false
+event('PLAYER_REGEN_ENABLED'); pending()
+event('PLAYER_TARGET_CHANGED'); pending()
+messages={}
+print=function(...) messages[#messages+1]={...} end
+SlashCmdList.FOREVERNEXTSHOT('history')
+print=output
+local historyText={}
+for i,row in ipairs(messages) do historyText[i]=row[1] end
+local report=table.concat(historyText,'\n')
+assert(#messages<=13 and report:find('combat ended') and report:find('restricted')
+ and report:find('HM =80 SS =10',1,true),'post-combat history lost retarget details')
+target=true
 function UnitGUID() return 'b' end
 C_UnitAuras.GetAuraDataByIndex=empty
 C_SpellBook.IsSpellKnown=function(id)
@@ -336,7 +405,13 @@ assert(not sniper.shown and left.shown and not right.shown)
 local db=ForeverNextShotDB
 local function click(label)
  for _,button in ipairs(buttons) do
-  if button.textValue==label then button.scripts.OnClick(button); return end
+  if button.textValue==label then
+   button.scripts.OnClick(button)
+   if label=='Marksmanship' or label=='Beast Mastery' then
+    assert(not button.template and not button.parent.shown,'profile menu did not close or uses a button skin')
+   end
+   return
+  end
  end
  error('Missing button '..label)
 end
@@ -391,14 +466,14 @@ mark:SetChecked(false)
 mark.scripts.OnClick(mark)
 assert(db.profiles.mm.mark==false and db.profiles.bm.mark==bmMark)
 assert(not mark:GetChecked(),'disabled Mark switch reverted')
-local offPosition=mark.knob.relative
+assert(mark.template=='UICheckButtonTemplate' and panel.template=='PortraitFrameTemplate')
 click('Beast Mastery')
 assert(mark:GetChecked()==(bmMark~=false),'switch did not load BM value')
 click('Marksmanship')
-assert(not mark:GetChecked() and mark.knob.relative==offPosition,'switch did not restore MM value')
+assert(not mark:GetChecked(),'switch did not restore MM value')
 mark:SetChecked(true)
 mark.scripts.OnClick(mark)
-assert(mark:GetChecked() and mark.knob.relative>offPosition,'enabled switch did not move right')
+assert(mark:GetChecked(),'enabled checkbox did not update')
 click('Use Marksmanship for gameplay')
 assert(db.specMode=='mm' and db.spec=='mm')
 assert(options['Arcane Shot'].shown and options['Sniper Shot cooldown'].shown)
@@ -416,6 +491,18 @@ assert(not options['Arcane Shot'].shown and not options['Sniper Shot cooldown'].
 assert(options['Aimed Shot'].shown and options['Show Mark and Sting timers'].shown)
 setAuto(true)
 assert(db.specMode=='auto' and db.spec=='bm')
+panel:Show()
+for _,name in ipairs({'Abilities','Auras','Cooldowns','Appearance','General'}) do
+ local found=false
+ for _,button in ipairs(buttons) do
+  if button.caption==name then button.scripts.OnClick(button); found=true; break end
+ end
+ assert(found,'missing sidebar entry '..name)
+ assert(mark.parent.shown==(name=='Auras'),'wrong aura page visibility')
+ assert(ForeverNextShotSizeSlider.parent.shown==(name=='Appearance'),'wrong size slider visibility')
+end
+click('Close')
+assert(not panel:IsShown(),'Close left the options panel open')
 panel.scripts.OnHide(panel)
 -- Shot range affects individual icons, never the shared target reminders.
 do
@@ -531,18 +618,18 @@ event('UNIT_AURA','player',{removedAuraInstanceIDs={777}}); pending()
 assert(buff.shown and buff.badgeTexture==rank,'Trueshot removal in combat')
 event('UNIT_AURA','player',{addedAuras={{spellId=rank,auraInstanceID=779}}}); pending()
 assert(not buff.shown)
--- Attacks must not interrupt the two-second readiness rotation.
+-- Time and the GCD must not change ready badges.
 local burst,trap
 for _,frame in ipairs(frames) do
  if frame.anchor=='TOPRIGHT' and frame.point=='TOPLEFT' then burst=frame end
  if frame.anchor=='BOTTOMRIGHT' and frame.point=='BOTTOMLEFT' then trap=frame end
 end
-local gcd,real=0,false
-C_SpellBook.IsSpellKnown=function(id) return id==19574 or id==3045 or id==1499 or id==20904 end
+local gcd,real,used=0,false,false
+C_SpellBook.IsSpellKnown=function(id) return id==19574 or id==3045 or id==13809 or id==1499 or id==20904 end
 C_Spell.GetSpellCooldown=function(id)
  if id==61304 then return {startTime=t,duration=gcd} end
- if id==19574 or id==3045 or id==1499 then
-  if real then return {isActive=true,startTime=t,duration=30} end
+ if id==19574 or id==3045 or id==13809 or id==1499 then
+  if real or (used and (id==19574 or id==1499)) then return {isActive=true,startTime=t,duration=30} end
   if id==19574 then return {isActive=gcd>0,isOnGCD=gcd>0,startTime='SECRET',duration='SECRET'} end
   return {isActive=gcd>0,startTime=t,duration=gcd}
  end
@@ -557,11 +644,15 @@ event('SPELLS_CHANGED'); pending()
 assert(burst.shown and burst.badgeTexture==19574 and trap.shown,'initial readiness')
 function InCombatLockdown() return true end
 gcd=1.5
-for _,icon in ipairs({19574,3045,456}) do
+for i=1,3 do
  event('SPELL_UPDATE_COOLDOWN'); pending()
- assert(burst.shown and burst.badgeTexture==icon and trap.shown,'GCD interrupted badge '..icon)
+ assert(burst.shown and burst.badgeTexture==19574 and trap.shown and trap.badgeTexture==1499,'badge changed on tick '..i)
  t=t+2.1
 end
+used=true
+event('SPELL_UPDATE_COOLDOWN'); pending()
+assert(burst.badgeTexture==3045 and trap.badgeTexture==13809,'badges did not switch after use')
+used=false
 real=true
 event('SPELL_UPDATE_COOLDOWN'); pending()
 assert(not burst.shown and not trap.shown,'real cooldown ignored during GCD')

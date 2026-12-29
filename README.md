@@ -84,6 +84,7 @@ Under **Cooldowns**, choose which ready abilities and items to show, including B
 | `/fns combat` | Toggle combat-only visibility. |
 | `/fns minimap` | Toggle the minimap button. |
 | `/fns hm` or `/fns ss` | Toggle the Hunter’s Mark or Serpent Sting reminder. |
+| `/fns history` | Show the latest 12 combat entries even without a target. Use `/fns history 2` for the preceding page. |
 | `/fns reset` | Restore the default HUD position and clear tracked timers. Saved preferences stay intact. |
 
 ## Troubleshooting
@@ -99,6 +100,8 @@ When the game hides aura data, the addon estimates durations from successful cas
 **Why do I see two sets of Hawk timers?**
 
 In the Beast Mastery profile, **Appearance → Hawk timers** controls the addon’s timers. **Hide Blizzard Hawk row** controls the game’s summon display separately. If the game protects that display during combat, the addon waits until combat ends to hide it.
+
+For Mark or Sting problems, run `/fns history` after combat and share a screenshot. The addon silently keeps the last 96 entries across pulls until you reload or log out. Times are in seconds. T numbers identify tracked targets and ? numbers indicate an unknown target ID. In and out refer to Sting range. Line of sight is unknown. A tilde (~) means estimated seconds and an equals sign (=) means confirmed seconds. Missing means the addon has no active timer.
 
 When reporting a problem, include your specialization, what happened, and the output of `/fns why`. For buff or cooldown issues, include `/fns buffs` or `/fns cds` as well.
 

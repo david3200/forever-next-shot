@@ -324,6 +324,7 @@ function work.rememberAura(a)
  local timed=public(expiry) and type(expiry)=='number' and expiry>0
  if timed and expiry<=now() then return end
  record[k]=timed and expiry or now()+spells[k][3]
+ record[k..'Observed']=now()
  record[k..'Instance']=public(a.auraInstanceID) and a.auraInstanceID or nil
  record[k..'Pending']=nil
 end
@@ -411,6 +412,10 @@ local function scanTargetAura(k)
       local expiry=a.expirationTime
       local timed=public(expiry) and type(expiry)=='number' and expiry>0
       if not timed or expiry>time then
+       -- Repeated scans of the same aura aren't new applications.
+       if (timed and expiry~=t[k]) or (public(a.auraInstanceID) and a.auraInstanceID~=t[k..'Instance']) then
+        t[k..'Observed']=time
+       end
        if timed then t[k]=expiry
        elseif not t[k] then t[k]=time+s[3] end
        if not sting then
@@ -435,7 +440,7 @@ local function scanTargetAura(k)
  -- Only a matching removal, expiry or readable out-of-combat scan clears a cast.
  if complete and not pending and not InCombatLockdown() then
   t[k]=nil
-  if sting then t.stingInstance,t.stingPending=nil,nil end
+  t[k..'Instance'],t[k..'Pending'],t[k..'Observed']=nil,nil,nil
  end
  local active=(t[k] or 0)>time
  if sting then
@@ -447,13 +452,18 @@ local function scanTargetAura(k)
 end
 local function aura(k)
  local cached=work.auras[k]
- -- Recheck misses on the next ordinary HUD update without starting an idle timer.
+ -- A retarget can precede readable aura data. Retry uncertain combat
+ -- results even when no further UNIT_AURA arrives during a kite.
  if not cached or (cached.refresh and cached.refresh<=now()) or (not cached.active and now()-cached.checked>=.5) then
   local active,expiry,estimated,instance=scanTargetAura(k)
   local record=targets[targetKey()]
   local pending=record and record[k..'Pending'] and work.canScan() and record[k..'Pending']
   cached={active=active,expiry=expiry,estimated=estimated,instance=instance,checked=now()}
   if active and expiry and expiry>now() then cached.refresh=expiry end
+  if estimated and InCombatLockdown() then
+   local delay=now()<(work.targetRetryUntil or 0) and .5 or 2
+   cached.refresh=math.min(cached.refresh or math.huge,now()+delay)
+  end
   if pending and pending>now() then cached.refresh=math.min(pending,now()+.25) end
   work.auras[k]=cached
  end
@@ -553,7 +563,15 @@ local function cornerBadge(anchor,r,g,b)
  return frame,icon
 end
 local badge,badgeIcon=cornerBadge('TOPRIGHT',1,.79,.24)
-local buffBadge,buffIcon=cornerBadge('TOPLEFT',.82,.92,1)
+local buffBadge,buffIcon=cornerBadge('TOPLEFT',1,1,1)
+-- Fade outward behind the buff rim without pulsing.
+for inset,alpha in ipairs({.95,.72,.48,.32,.2,.12,.06,.03}) do
+ local halo=buffBadge:CreateTexture(nil,'BACKGROUND',nil,-1)
+ halo:SetPoint('TOPLEFT',-inset,inset)
+ halo:SetPoint('BOTTOMRIGHT',inset,-inset)
+ halo:SetColorTexture(.1,.85,1,alpha)
+ shapeTexture(buffBadge,halo)
+end
 local function updateBuffBadge()
  local id
  if trueshotID or aspectID then
@@ -615,27 +633,14 @@ local function trinketIcon(slot)
  if usable and read(usable,id)~=true then return end
  return read(GetInventoryItemTexture,'player',slot)
 end
--- Keep a stable slot order and rotate only while several cooldowns are ready.
-local icons={}
-local selected,rotateAt=0,0
+-- Show the first ready ability or item in priority order.
 local function updateBadge()
- icons[1]=burstIcon('wrath')
- icons[2]=burstIcon('rapid')
- icons[3]=enabled('trinkets') and trinketIcon(13)
- icons[4]=enabled('trinkets') and trinketIcon(14)
- local time=now()
- if not icons[selected] or time>=rotateAt then
-  local first=icons[selected] and selected or 0
-  selected=0
-  for offset=0,3 do
-   local index=(first+offset)%4+1
-   if icons[index] then selected=index; break end
-  end
-  rotateAt=time+2
+ local icon=burstIcon('wrath') or burstIcon('rapid')
+ if not icon and enabled('trinkets') then
+  icon=trinketIcon(13) or trinketIcon(14)
  end
- if selected==0 then badge:Hide(); return end
- for i=1,4 do if i~=selected and icons[i] then work.wake(rotateAt); break end end
- badgeIcon:SetTexture(icons[selected])
+ if not icon then badge:Hide(); return end
+ badgeIcon:SetTexture(icon)
  badge:Show()
 end
 -- Two halves meet behind the opaque icon. Fade outward without animation.
@@ -1019,20 +1024,12 @@ local function showTiles(preview)
  return true
 end
 local trapBadge,trapIcon=cornerBadge('BOTTOMRIGHT',1,.58,.18)
-local trapSlot,trapRotateAt=0,0
+local trapSlot=0
 local function updateTrapBadge()
  if enabled('traps') then
-  local time=now()
-  local first=trapSlot>0 and time<trapRotateAt and trapSlot-1 or trapSlot
-  for offset=0,#traps-1 do
-   local index=(first+offset)%#traps+1
-   local id=traps[index]
+  for index,id in ipairs(traps) do
    local icon=readySpell(id) and read(C_Spell.GetSpellTexture,id)
    if icon then
-    if index~=trapSlot or time>=trapRotateAt then trapRotateAt=time+2 end
-    for _,other in ipairs(traps) do
-     if other~=id and readySpell(other) then work.wake(trapRotateAt); break end
-    end
     trapSlot=index
     trapIcon:SetTexture(icon)
     trapBadge:Show()
@@ -1078,7 +1075,7 @@ end
 local function previewBadges()
  local step=math.floor((now()-previewStart)/2)
  local function sample(frame,icon,list,fallback)
-  local item=#list>0 and list[step%#list+1]
+  local item=#list>0 and list[list==samples.buffs and step%#list+1 or 1]
   icon:SetTexture(item and item[2] or fallback)
   frame:SetAlpha(item and enabled(item[1]) and 1 or .5)
   frame:Show()
@@ -1233,6 +1230,39 @@ local function positionDebuffs()
  debuffs:Show()
  return true
 end
+-- Keep recent combat changes across pulls and Feign Death, without chat spam.
+work.history={}
+function work.logChange(message)
+ local rows=work.history
+ if #rows>=96 then table.remove(rows,1) end
+ rows[#rows+1]=('%.1f %s'):format(now(),message)
+end
+local function logDebuffs(mark,sting)
+ if not InCombatLockdown() then return end
+ local record=targets[currentGUID or epoch]
+ local range=read(C_Spell.IsSpellInRange,spells.sting.id,'target')
+ local scan=work.canScan()
+ local m=mark and work.auras.mark
+ local s=sting and work.auras.sting
+ local last=work.lastSnapshot
+ if last and last.epoch==epoch and last.record==record and last.range==range and last.scan==scan
+  and last.mark==(m and m.active) and last.sting==(s and s.active)
+  and last.me==(m and m.estimated) and last.se==(s and s.estimated)
+  and last.mt==(m and m.expiry) and last.st==(s and s.expiry) then return end
+ work.lastSnapshot={epoch=epoch,record=record,range=range,scan=scan,
+  mark=m and m.active,sting=s and s.active,me=m and m.estimated,se=s and s.estimated,
+  mt=m and m.expiry,st=s and s.expiry}
+ local function status(a)
+  if not a then return 'off' end
+  if not a.active then return 'missing' end
+  return (a.estimated and '~' or '=')..math.ceil(math.max(0,(a.expiry or now())-now()))
+ end
+ if record and not record.logID then record.logID=epoch end
+ local target=currentGUID and record and ('T'..record.logID) or ('?'..epoch)
+ work.logChange(target..(scan and ' scan' or ' restricted')..
+  (range==true and ' in' or range==false and ' out' or ' range?')..
+  ' HM '..status(m)..' SS '..status(s))
+end
 local function targetReminders()
  local showTimers=positionDebuffs()
  local mark=enabled('mark') and spells.mark.known
@@ -1242,6 +1272,7 @@ local function targetReminders()
  if showTimers then paintDebuff(debuffs.slots[1],'mark',mark and marked,expires,estimated) end
  local stung
  if sting then stung,expires,estimated=aura('sting') end
+ logDebuffs(mark,sting)
  if showTimers then paintDebuff(debuffs.slots[2],'sting',sting and stung,expires,estimated) end
  return mark and not marked,sting and not stung
 end
@@ -1393,6 +1424,8 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
    wipe(work.auras)
   else buffsScanned=false; wipe(work.auras) end
  elseif event=='PLAYER_REGEN_ENABLED' or event=='PLAYER_REGEN_DISABLED' or event=='PLAYER_ENTERING_WORLD' then
+  if event=='PLAYER_REGEN_ENABLED' then work.logChange('combat ended') end
+  work.lastSnapshot=nil
   buffsScanned=false
   nextScan=0
   wipe(work.auras)
@@ -1413,8 +1446,12 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
  elseif event=='PLAYER_DEAD' then clearHawks()
  elseif event=='PLAYER_TOTEM_UPDATE' then
   nextScan=0
- elseif event=='PLAYER_TARGET_CHANGED' then
+ elseif event=='SPELL_RANGE_CHECK_UPDATE' then
   wipe(work.auras)
+ elseif event=='PLAYER_TARGET_CHANGED' then
+  if InCombatLockdown() and not UnitExists('target') then work.logChange('target cleared') end
+  wipe(work.auras)
+  work.targetRetryUntil=now()+2
   -- Anonymous records cannot survive a target switch. Keep GUIDs only
   -- while a debuff or in-flight Sting can still matter on a return visit.
   local time=now()
@@ -1433,6 +1470,7 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   if not public(id) or not id or id==0 then id=sent and sent.id or nil end
   if not id then
    work.lastCast='unidentified'
+   if InCombatLockdown() then work.logChange('unidentified cast') end
    wipe(work.auras)
    work.queue()
    return
@@ -1444,6 +1482,9 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   local s=spells[k]
   if s then
    if k=='sting' or k=='mark' then
+    if InCombatLockdown() then
+     work.logChange('cast '..k..(sent and sent.epoch~=epoch and ' after target switch' or ''))
+    end
     local key
     if sent and sent.epoch~=epoch then
      -- A late success belongs to the original target. Anonymous keys
@@ -1455,9 +1496,15 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
     end
     targets[key]=targets[key] or {}
     work.auras[k]=nil
-    targets[key][k]=now()+s[3]
-    targets[key][k..'Pending']=now()+(k=='sting' and 1.5 or .5)
-    targets[key][k..'Instance']=nil
+    -- UNIT_AURA can arrive before SUCCEEDED. Keep its expiry and removal
+    -- ID. Without a readable SENT event, allow a short ordering window.
+    local record,time=targets[key],now()
+    local observed=record[k..'Observed']
+    if not observed or observed<(sent and sent.time or time-.5) or (record[k] or 0)<=time then
+     record[k]=time+s[3]
+     record[k..'Pending']=time+(k=='sting' and 1.5 or .5)
+     record[k..'Instance'],record[k..'Observed']=nil,nil
+    end
    else
     -- Use the actual cast rank, including Multi-Shot on the Aimed Shot timer.
     local cd=read(C_Spell.GetSpellCooldown,id)
@@ -1497,8 +1544,15 @@ F:RegisterUnitEvent('UNIT_SPELLCAST_SENT','player')
 F:RegisterUnitEvent('UNIT_FLAGS','target','player')
 F:RegisterUnitEvent('UNIT_FACTION','target','player')
 F:RegisterUnitEvent('UNIT_HEALTH','target')
-local panel=CreateFrame('Frame','ForeverNextShotSettings',UIParent)
-panel:SetSize(660,480)
+local panel=CreateFrame('Frame','ForeverNextShotSettings',UIParent,'PortraitFrameTemplate')
+panel:SetSize(696,498)
+local settingsTitle='Forever Next Shot - Options'
+if panel.SetTitle then panel:SetTitle(settingsTitle)
+elseif panel.TitleText then panel.TitleText:SetText(settingsTitle) end
+local portraitIcon=read(C_Spell.GetSpellTexture,spells.arcane.id) or 132218
+if panel.SetPortraitToAsset then panel:SetPortraitToAsset(portraitIcon)
+elseif panel.SetPortraitToTexture then panel:SetPortraitToTexture(portraitIcon)
+elseif panel.portrait then panel.portrait:SetTexture(portraitIcon) end
 panel:SetClampedToScreen(true)
 panel:SetFrameStrata('DIALOG')
 panel:Hide()
@@ -1524,24 +1578,11 @@ local function createSettings()
  local names={mm='Marksmanship',bm='Beast Mastery'}
  local pages,tabs,rows={},{},{}
  local active='General'
- local function fill(parent,r,g,b,a)
-  local t=parent:CreateTexture(nil,'BACKGROUND')
-  t:SetAllPoints()
-  t:SetColorTexture(r,g,b,a or 1)
-  return t
- end
  local function text(parent,x,y,value,font)
   local label=parent:CreateFontString(nil,'OVERLAY',font or 'GameFontHighlight')
   label:SetPoint('TOPLEFT',x,-y)
   label:SetText(value)
   return label
- end
- local function bar(parent,x,y,w,h,r,g,b)
-  local t=parent:CreateTexture(nil,'ARTWORK')
-  t:SetPoint('TOPLEFT',x,-y)
-  t:SetSize(w,h)
-  t:SetColorTexture(r,g,b)
-  return t
  end
  local function hover(parent)
   local t=parent:CreateTexture(nil,'HIGHLIGHT')
@@ -1549,39 +1590,52 @@ local function createSettings()
   t:SetColorTexture(1,.86,.55,.075)
  end
  local function button(parent,x,y,w,label,click)
-  local b=CreateFrame('Button',nil,parent)
-  b:SetSize(w,28)
+  local b=CreateFrame('Button',nil,parent,'UIPanelButtonTemplate')
+  b:SetSize(w,24)
   b:SetPoint('TOPLEFT',x,-y)
-  fill(b,.15,.18,.22)
-  hover(b)
-  b:SetFontString(text(b,11,7,label))
   b:SetText(label)
   b:SetScript('OnClick',click)
   return b
  end
- fill(panel,.045,.055,.075,.99)
- bar(panel,0,0,660,2,.78,.58,.27)
- bar(panel,16,87,628,1,.22,.24,.27)
- button(panel,620,10,28,'X',function() panel:Hide() end)
- local title=text(panel,22,15,'Forever Next Shot','GameFontNormalLarge')
- title:SetTextColor(1,.82,.48)
- text(panel,22,55,'Editing profile','GameFontHighlight')
- local status=text(panel,359,55,'')
- local selector=button(panel,127,47,196,'',nil)
- for i=0,4 do
-  bar(selector,170+i,11+i,10-2*i,1,1,.82,.48)
+ text(panel,78,48,'Editing profile','GameFontNormal')
+ local status=text(panel,392,48,'')
+ local selector=CreateFrame('Button',nil,panel,'BackdropTemplate')
+ selector:SetPoint('TOPLEFT',183,-41)
+ selector:SetSize(184,28)
+ local function field(frame)
+  frame:SetBackdrop({bgFile='Interface\\Buttons\\WHITE8X8',edgeFile='Interface\\Tooltips\\UI-Tooltip-Border',edgeSize=12,
+   insets={left=3,right=3,top=3,bottom=3}})
+  frame:SetBackdropColor(.055,.04,.025,1)
+  frame:SetBackdropBorderColor(.88,.68,.38)
  end
- local menu=CreateFrame('Frame',nil,panel)
+ field(selector)
+ selector:SetFontString(text(selector,11,7,''))
+ hover(selector)
+ local arrow=selector:CreateTexture(nil,'ARTWORK')
+ arrow:SetTexture('Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up')
+ arrow:SetSize(24,24)
+ arrow:SetPoint('RIGHT',-3,0)
+ local menu=CreateFrame('Frame',nil,panel,'BackdropTemplate')
  menu:SetPoint('TOPLEFT',selector,'BOTTOMLEFT',0,0)
- menu:SetSize(196,64)
+ menu:SetSize(184,54)
  menu:SetFrameStrata('FULLSCREEN_DIALOG')
  menu:EnableMouse(true)
- fill(menu,.08,.09,.12)
+ field(menu)
+ menu:SetBackdropColor(.015,.01,.005,.96)
  menu:Hide()
  panel:SetScript('OnMouseDown',function() menu:Hide() end)
  selector:SetScript('OnClick',function() menu:SetShown(not menu:IsShown()) end)
  for i,key in ipairs({'mm','bm'}) do
-  button(menu,4,4+(i-1)*28,188,names[key],function()
+  local row=CreateFrame('Button',nil,menu)
+  row:SetSize(174,22)
+  row:SetPoint('TOPLEFT',5,-5-(i-1)*22)
+  row:SetFontString(text(row,6,4,names[key]))
+  row:SetText(names[key])
+  local highlight=row:CreateTexture(nil,'HIGHLIGHT')
+  highlight:SetAllPoints()
+  highlight:SetTexture('Interface\\QuestFrame\\UI-QuestTitleHighlight')
+  highlight:SetBlendMode('ADD')
+  row:SetScript('OnClick',function()
    menu:Hide()
    work.preview=key~=db.spec and key or nil
    refresh()
@@ -1595,29 +1649,37 @@ local function createSettings()
    page:SetShown(id==name)
    local tab=tabs[id]
    tab.bg:SetShown(id==name)
-   tab.edge:SetShown(id==name)
-   if id==name then tab.label:SetTextColor(1,.82,.48)
-   else tab.label:SetTextColor(.78,.82,.88) end
+   if id==name then tab.label:SetTextColor(1,1,1)
+   else tab.label:SetTextColor(1,.82,0) end
   end
  end
+ local sidebar=CreateFrame('Frame',nil,panel,'InsetFrameTemplate')
+ sidebar:SetPoint('TOPLEFT',9,-79)
+ sidebar:SetSize(157,380)
  for i,name in ipairs({'General','Abilities','Auras','Cooldowns','Appearance'}) do
-  local tab=CreateFrame('Button',nil,panel)
-  tab:SetSize(145,38)
-  tab:SetPoint('TOPLEFT',12,-96-(i-1)*42)
-  tabs[name]={bg=fill(tab,.19,.16,.12),edge=bar(tab,0,0,3,38,.96,.73,.34),
-   label=text(tab,12,12,name)}
+  local tab=CreateFrame('Button',nil,sidebar)
+  tab:SetSize(149,30)
+  tab:SetPoint('TOPLEFT',4,-7-(i-1)*30)
+  local selected=tab:CreateTexture(nil,'BACKGROUND')
+  selected:SetAllPoints()
+  selected:SetTexture('Interface\\QuestFrame\\UI-QuestTitleHighlight')
+  selected:SetBlendMode('ADD')
+  tabs[name]={bg=selected,label=text(tab,10,8,name,'GameFontNormal')}
   hover(tab)
   tab:SetScript('OnClick',function() showPage(name) end)
-  local page=CreateFrame('Frame',nil,panel)
+  local page=CreateFrame('Frame',nil,panel,'InsetFrameTemplate')
   pages[name]=page
-  page:SetSize(479,365)
-  page:SetPoint('TOPLEFT',168,-96)
-  fill(page,.09,.105,.13)
-  text(page,18,16,name,'GameFontNormalLarge'):SetTextColor(1,.82,.48)
-  bar(page,18,43,443,1,.21,.23,.27)
+  page:SetSize(518,380)
+  page:SetPoint('TOPLEFT',169,-79)
+  text(page,22,17,name,'GameFontNormalLarge')
+  local rule=page:CreateTexture(nil,'ARTWORK')
+  rule:SetPoint('TOPLEFT',22,-42)
+  rule:SetSize(474,1)
+  rule:SetColorTexture(.7,.54,.27,.5)
  end
  showPage(active)
- text(panel,24,437,'Auto-save enabled','GameFontHighlightSmall'):SetTextColor(.68,.73,.8)
+ text(panel,19,472,'Changes are saved immediately.','GameFontDisableSmall')
+ button(panel,582,465,104,'Close',function() panel:Hide() end)
  function work.setMode(choice)
   db.specMode=choice
   work.selectProfile()
@@ -1626,24 +1688,19 @@ local function createSettings()
   update()
  end
  local function option(page,index,title,hint,get,set,profile)
-  local c=CreateFrame('CheckButton',nil,pages[page])
-  c:SetPoint('TOPLEFT',10,-46-(index-1)*59)
-  c:SetSize(459,58)
-  hover(c)
-  text(c,8,10,title)
-  text(c,8,30,hint,'GameFontHighlightSmall'):SetTextColor(.72,.76,.82)
-  bar(c,8,57,443,1,.15,.17,.20)
-  local track=bar(c,414,19,36,18,.25,.29,.34)
-  local knob=c:CreateTexture(nil,'OVERLAY')
-  knob:SetSize(12,12)
-  knob:SetColorTexture(1,1,1)
+  local c=CreateFrame('CheckButton',nil,pages[page],'UICheckButtonTemplate')
+  c:SetPoint('TOPLEFT',14,-52-(index-1)*62)
+  c:SetSize(32,32)
+  c:SetHitRectInsets(0,-452,0,-18)
+  text(c,36,9,title)
+  text(c,36,29,hint,'GameFontHighlightSmall'):SetTextColor(.76,.73,.66)
   c:SetScript('OnClick',function(self)
    menu:Hide()
    set(not not self:GetChecked())
    refresh()
    update()
   end)
-  rows[#rows+1]={control=c,get=get,profile=profile,track=track,knob=knob}
+  rows[#rows+1]={control=c,get=get,profile=profile}
  end
  local function setting(page,index,key,title,hint,profile)
   option(page,index,title,hint,function() return db.profiles[work.editProfile()][key]~=false end,
@@ -1685,7 +1742,7 @@ local function createSettings()
  local function sync()
   local profile=work.editProfile()
   selector:SetText(names[profile])
-  status:SetText('|cff94dcb4Active HUD|r   '..names[db.spec])
+  status:SetText('|cffffd100Active HUD|r   '..names[db.spec])
   local manual=db.specMode~='auto'
   guidance:SetText('Choose another profile above to switch the active HUD.')
   guidance:SetShown(manual and profile==db.spec)
@@ -1695,10 +1752,6 @@ local function createSettings()
    row.control:SetShown(not row.profile or row.profile==profile)
    local on=row.get()
    row.control:SetChecked(on)
-   row.knob:ClearAllPoints()
-   row.knob:SetPoint('TOPLEFT',on and 435 or 417,-22)
-   if on then row.track:SetColorTexture(.18,.55,.42)
-   else row.track:SetColorTexture(.28,.31,.36) end
   end
  end
  return pages.Appearance,sync,menu
@@ -1718,23 +1771,17 @@ local function moveIcon()
  end
  update()
 end
-local sizeText=appearance:CreateFontString(nil,'OVERLAY','GameFontHighlight')
+local sizeText=appearance:CreateFontString(nil,'OVERLAY','GameFontNormal')
 sizeText:SetPoint('TOPLEFT',18,-66)
-local sizeSlider=CreateFrame('Slider',nil,appearance)
-sizeSlider:SetPoint('TOPLEFT',150,-61)
-sizeSlider:SetSize(170,24)
+local sizeSlider=CreateFrame('Slider','ForeverNextShotSizeSlider',appearance,'OptionsSliderTemplate')
+sizeSlider:SetPoint('TOPLEFT',153,-65)
+sizeSlider:SetSize(275,17)
+if ForeverNextShotSizeSliderLow then ForeverNextShotSizeSliderLow:SetText('24') end
+if ForeverNextShotSizeSliderHigh then ForeverNextShotSizeSliderHigh:SetText('200') end
 sizeSlider:SetOrientation('HORIZONTAL')
 sizeSlider:SetMinMaxValues(24,200)
 sizeSlider:SetValueStep(1)
 sizeSlider:SetObeyStepOnDrag(true)
-local rail=sizeSlider:CreateTexture(nil,'BACKGROUND')
-rail:SetPoint('CENTER')
-rail:SetSize(166,4)
-rail:SetColorTexture(.48,.42,.3,1)
-local thumb=sizeSlider:CreateTexture(nil,'ARTWORK')
-thumb:SetSize(12,20)
-thumb:SetColorTexture(1,.8,.28,1)
-sizeSlider:SetThumbTexture(thumb)
 local function resizeIcon(value)
  local size=math.max(24,math.min(200,math.floor(value+.5)))
  db.size=size
@@ -1808,6 +1855,16 @@ work.toggleSettings=toggleSettings
 SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
  if not db then return end
  local cmd,arg=msg:match('^(%S*)%s*(.-)$'); cmd=cmd:lower()
+ if cmd=='history' then
+  local rows=work.history
+  if #rows==0 then print('FNS has no combat history yet.'); return end
+  local pages=math.ceil(#rows/12)
+  local page=math.min(pages,math.max(1,math.floor(tonumber(arg) or 1)))
+  local finish=#rows-(page-1)*12
+  print('FNS history '..page..'/'..pages..'  ~ estimated, = confirmed, ? unknown ID, range for Sting')
+  for i=math.max(1,finish-11),finish do print(rows[i]) end
+  return
+ end
  if cmd=='cds' then
   local function timing(start,duration,active)
    if not public(start) or not public(duration) or not public(active) then return 'restricted' end
@@ -1850,7 +1907,8 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
  end
  if cmd=='debuffs' then
   if not UnitExists('target') then print('FNS: no target'); return end
-  print('FNS 1.33.4 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none')
+  print('FNS 1.36.0 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none',
+   'aura scan',work.canScan() and 'allowed' or 'restricted','target ID',currentGUID and 'known' or 'unknown')
   -- Report the existing state even if a subsequent UI refresh fails.
   local record=targets[currentGUID or epoch] or {}
   for _,key in ipairs({'mark','sting'}) do
@@ -1873,7 +1931,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if missing==nil then return 'unknown' end
    return missing and 'missing' or 'active'
   end
-  print('FNS 1.33.4',scanStatus)
+  print('FNS 1.36.0',scanStatus)
   print('Trueshot Aura',status('trueshot',trueshotID,missingTrueshot))
   print('Aspect of the Hawk',status('aspect',aspectID,missingAspect))
   if not enabled('sting') then print('Serpent Sting disabled')
@@ -1884,7 +1942,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  elseif cmd=='why' then
-  print('FNS 1.33.4',work.profile(),table.concat(tiles[work.profile()],' + '))
+  print('FNS 1.36.0',work.profile(),table.concat(tiles[work.profile()],' + '))
   if UnitExists('target') then
    print('Mark',aura('mark') and 'active' or 'missing','Sting',aura('sting') and 'active' or 'missing')
   end
