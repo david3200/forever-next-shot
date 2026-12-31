@@ -1,4 +1,4 @@
-# Forever Next Shot
+# <img src="docs/images/forever-next-shot.png" width="48" height="48" alt=""> Forever Next Shot
 
 Forever Next Shot is a Hunter addon for **WoW Forever**. It puts shot cooldowns, missing debuffs, and specialization reminders together in a movable HUD so you can see what’s ready while watching your target.
 
@@ -35,6 +35,7 @@ AddOns/
 └── ForeverNextShot/
     ├── ForeverNextShot.toc
     ├── ForeverNextShot.lua
+    ├── ForeverNextShot.tga
     ├── StingBubble.tga
     ├── ManaPool.tga
     └── Libs/
@@ -101,7 +102,11 @@ Check that you’re on a Hunter with a living, attackable target. To see the HUD
 
 Hunter’s Mark counts from any hunter. Serpent Sting counts only from you. If the game blocks aura scans and the addon has no information for a debuff, its status is **unknown**. Its glow stays off while the addon retries. A recorded removal or an expired timer can still trigger a reminder.
 
-The addon uses Blizzard’s countdown when available. The HUD displays estimated and confirmed times in the same format. If you first see another hunter’s Mark with its duration hidden, the estimate can start at two minutes even if the Mark is older. The addon can restore timers when you return to a target with a stable target ID. Use `/fns debuffs` to check each debuff’s status.
+The HUD displays estimated and confirmed times in the same format. If you first see another hunter’s Mark with its duration hidden, the estimate can start at two minutes even if the Mark is older. The addon can restore timers when you return to a target with a stable target ID. Use `/fns debuffs` to check each debuff’s status.
+
+**What happens if I reload during combat?**
+
+The addon uses the last spell ranks saved for that character. Without a saved scan, successful casts can restore individual shots. The addon checks your spellbook again when combat ends.
 
 **Why do I see two sets of Hawk timers?**
 

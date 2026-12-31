@@ -98,12 +98,22 @@ assert(queued==1)
 pending()
 assert(#timers==0 and reads==0 and not f.shown)
 local button=LibStub('LibDBIcon-1.0'):GetMinimapButton('ForeverNextShot')
+assert(button.dataObject.icon=='Interface/AddOns/ForeverNextShot/ForeverNextShot')
 assert(button and not button.shown and ForeverNextShotDB.icon.minimapPos==90)
 SlashCmdList.FOREVERNEXTSHOT('minimap')
 assert(button.shown)
 target=true
 event('PLAYER_TARGET_CHANGED'); pending()
 assert(f.shown and reads==3)
+do
+ local before=queued
+ for i=1,20 do event('SPELL_RANGE_CHECK_UPDATE',99999,true,true) end
+ assert(queued==before,'unrelated range checks queued redraws')
+ event('SPELL_RANGE_CHECK_UPDATE',14287,false,true)
+ assert(queued==before+1,'Arcane range update ignored')
+ pending()
+ assert(reads==3,'range updates invalidated aura cache')
+end
 event('SPELL_UPDATE_COOLDOWN'); pending()
 assert(reads==3)
 local q=queued
@@ -560,7 +570,7 @@ do
  local saved=C_Spell.GetSpellCooldown
  local start,gcd=t,0
  C_Spell.GetSpellCooldown=function(id)
-  if id==20904 and t<start+6 then return {isActive=true,startTime=start,duration=6} end
+  if id==20904 and t<start+6 then return {isActive=true,isOnGCD=true,startTime=start,duration=6} end
   if gcd>0 then return {isActive=true,isOnGCD=true,startTime=t,duration=gcd} end
   return {isActive=false}
  end
@@ -835,7 +845,7 @@ for _,spec in ipairs({'mm','bm'}) do
  end
  for _,id in ipairs({left.icon.texture,right.icon.texture}) do
   blocked=id
-  event('SPELL_RANGE_CHECK_UPDATE'); pending()
+  event('SPELL_RANGE_CHECK_UPDATE',id,false,true); pending()
   assert(left.icon.gray==(blocked==left.icon.texture) and right.icon.gray==(blocked==right.icon.texture))
   assert(not left.pool.shown and not right.pool.shown)
   local usable=C_Spell.IsSpellUsable
@@ -982,6 +992,21 @@ event('UNIT_AURA','player',{removedAuraInstanceIDs={777}}); pending()
 assert(buff.shown and buff.badgeTexture==rank,'Trueshot removal in combat')
 event('UNIT_AURA','player',{addedAuras={{spellId=rank,auraInstanceID=779}}}); pending()
 assert(not buff.shown)
+-- Combat ends before aura secrecy. No player event follows the restriction.
+do
+ active=false
+ event('UNIT_AURA','player',{isFullUpdate=true}); pending()
+ function InCombatLockdown() return false end
+ event('PLAYER_REGEN_ENABLED'); pending()
+ assert(not buff.shown,'restricted scan guessed Trueshot was missing')
+ local retry=timers[#timers]
+ assert(not retry.canceled and retry.delay<=.51,'missing post-combat buff retry')
+ C_Secrets.ShouldAurasBeSecret=function() return false end
+ t=t+retry.delay
+ retry.fn(); pending()
+ assert(buff.shown and buff.badgeTexture==rank,'Trueshot stayed hidden after secrecy lifted')
+ active=true
+end
 -- Cheetah is deliberate. Only the missing Hawk prompt should go quiet.
 do
  local lookup=C_UnitAuras.GetPlayerAuraBySpellID
@@ -1202,6 +1227,7 @@ do
   combat,ready=locked,false
   target=true
   ForeverNextShotDB={}
+  ForeverNextShotRanks=nil
   local first=#frames+1
   LibStub=nil
   loadAddon()
@@ -1263,5 +1289,49 @@ do
    pending()
   end
  end
+end
+-- Combat reloads use only this character's saved ranks until a safe scan.
+do
+ local locked=false
+ function InCombatLockdown() return locked end
+ C_Secrets.ShouldAurasBeSecret=InCombatLockdown
+ C_SpellBook={IsSpellKnown=function(id)
+  assert(not locked,'spellbook queried in lockdown')
+  return id==20904 or id==14287 or id==1310786
+ end}
+ C_Spell.GetSpellCooldown=function() return {isActive=false} end
+ C_Spell.GetSpellTexture=function(id) return id end
+ local function login()
+  local first=#frames+1
+  LibStub=nil
+  loadAddon()
+  f=ForeverNextShotFrame
+  event('PLAYER_LOGIN'); pending()
+  event('PLAYER_ENTERING_WORLD'); pending()
+  local l,r
+  for i=first,#frames do
+   local frame=frames[i]
+   if frame.timer and frame.point=='LEFT' then l=frame end
+   if frame.timer and frame.point=='RIGHT' then r=frame end
+  end
+  return l,r
+ end
+ ForeverNextShotDB,ForeverNextShotRanks={},nil
+ target=true
+ login()
+ locked=true
+ local l,r=login()
+ assert(f.shown and l.shown and l.icon.texture==20904 and r.shown and r.icon.texture==14287)
+ ForeverNextShotRanks=nil
+ l,r=login()
+ event('UNIT_SPELLCAST_SUCCEEDED','player','multi',25294); pending()
+ assert(not l.shown,'Multi-Shot incorrectly granted Aimed')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','aimed',20904); pending()
+ assert(f.shown and l.shown and l.icon.texture==20904,'uncached Aimed cast lost in combat')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','hawk',1293241); pending()
+ assert(l.icon.texture==1293241 and ForeverNextShotDB.spec=='bm','Hawk cast did not recover BM')
+ locked=false
+ event('PLAYER_REGEN_ENABLED'); pending()
+ assert(ForeverNextShotDB.spec=='mm' and r.icon.texture==14287,'safe scan did not replace combat fallback')
 end
 print('Forever Next Shot smoke tests passed')

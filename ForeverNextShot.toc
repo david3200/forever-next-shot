@@ -1,8 +1,10 @@
 ## Interface: 16001
 ## Title: Forever Next Shot
-## Version: 2.1.0
+## IconTexture: Interface\AddOns\ForeverNextShot\ForeverNextShot
+## Version: 2.1.1
 ## Notes: Marksmanship and Beast Mastery shot reminders and cooldowns
 ## SavedVariables: ForeverNextShotDB
+## SavedVariablesPerCharacter: ForeverNextShotRanks
 Libs/LibStub.lua
 Libs/CallbackHandler-1.0.lua
 Libs/LibDataBroker-1.1.lua

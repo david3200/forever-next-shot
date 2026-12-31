@@ -17,7 +17,8 @@ local function read(fn,...)
 end
 local function now() return GetTime() end
 local work={auras={},ranges={},unknown={},texts={}}
-work.version='FNS 2.1.0'
+work.version='FNS 2.1.1'
+work.logo='Interface/AddOns/ForeverNextShot/ForeverNextShot'
 function work.wake(at)
  if at and at<math.huge and at>now() and (not work.deadline or at<work.deadline) then work.deadline=at end
 end
@@ -139,9 +140,9 @@ end
 local function scanBuffs()
  if not trueshotID and not aspectID then return end
  if buffsScanned then return end
- buffsScanned=true
  scanStatus='limited scan (last known or estimated)'
  if not C_UnitAuras or not work.canScan() then return end
+ buffsScanned=true
  -- A direct hit is conclusive. A miss may be a lower rank from another hunter.
  if C_UnitAuras.GetPlayerAuraBySpellID and not InCombatLockdown() then
   local function present(key)
@@ -222,8 +223,37 @@ end
 local pendingResolve=false
 work.castRanks={}
 local traps={}
+local function applySelection(selected)
+ traps={}
+ for _,key in ipairs({'freezing','frost','explosive','immolation'}) do
+  if selected[key] then traps[#traps+1]=selected[key] end
+ end
+ work.selectProfile()
+ burstIDs.rapid,burstIDs.wrath=selected.rapid,selected.wrath
+ trueshotID,aspectID=selected.trueshot,selected.aspect
+ buffsScanned=false
+ missingTrueshot,missingAspect=nil,nil
+ for _,id in pairs({trueshotID,aspectID}) do
+  buffTextures[id]=read(C_Spell.GetSpellTexture,id) or buffTextures[id]
+ end
+end
 local function resolve()
- if InCombatLockdown() then pendingResolve=true; return end
+ if InCombatLockdown() then
+  pendingResolve=true
+  -- Only use the last out-of-combat scan from this character.
+  if type(ForeverNextShotRanks)=='table' then
+   local selected={}
+   for key,id in pairs(ForeverNextShotRanks) do
+    if registry[key] and type(id)=='number' and id>0 and (not byID[id] or byID[id]==key) then
+     selected[key],byID[id]=id,key
+     local s=spells[key]
+     if s then s.id,s.known=id,true end
+    end
+   end
+   applySelection(selected)
+  end
+  return
+ end
  local book=C_SpellBook
  if not book then return end
  local bank=Enum.SpellBookSpellBank.Player
@@ -270,12 +300,16 @@ local function resolve()
   -- A partial startup scan can run between the opening shot and combat.
   -- Keep a proven rank until the book catches up or explicitly excludes it.
   local cast=work.castRanks[k]
-  if cast and (selected[k] or excluded[cast.id] or cast.expires<=now()) then
+  local otherSpec=(k=='hawk' and selected.sniper) or (k=='sniper' and selected.hawk)
+  if cast and (selected[k] or otherSpec or excluded[cast.id] or cast.expires<=now()) then
    work.castRanks[k],cast=nil,nil
   end
   local rank=selected[k] or (cast and cast.id)
   s.id=rank or s[2]
   s.known=rank~=nil
+ end
+ if selected.aimed or selected.arcane or selected.hawk or selected.sniper then
+  ForeverNextShotRanks=selected
  end
  wipe(work.auras)
  if C_Spell.EnableSpellRangeCheck then
@@ -287,18 +321,7 @@ local function resolve()
   for id in pairs(wanted) do if not work.ranges[id] then C_Spell.EnableSpellRangeCheck(id,true) end end
   work.ranges=wanted
  end
- traps={}
- for _,key in ipairs({'freezing','frost','explosive','immolation'}) do
-  if selected[key] then traps[#traps+1]=selected[key] end
- end
- work.selectProfile()
- burstIDs.rapid,burstIDs.wrath=selected.rapid,selected.wrath
- trueshotID,aspectID=selected.trueshot,selected.aspect
- buffsScanned=false
- missingTrueshot,missingAspect=nil,nil
- for _,id in pairs({trueshotID,aspectID}) do
-  buffTextures[id]=read(C_Spell.GetSpellTexture,id) or buffTextures[id]
- end
+ applySelection(selected)
 end
 -- Keep the original interval so a swipe starts at the correct angle even
 -- when a shot first becomes visible partway through its cooldown.
@@ -335,8 +358,9 @@ local function cooldown(k)
  end
  if readable and not inactive then
   local stop=c.startTime+c.duration
-  local gcd=c.duration>0 and ((public(c.isOnGCD) and c.isOnGCD==true)
-   or ((not public(c.isOnGCD) or c.isOnGCD==nil) and c.duration<=1.6 and matchesGCD(c.startTime,c.duration)))
+  -- A real shot cooldown can share the GCD flag on its first snapshot.
+  local gcd=c.duration>0 and c.duration<=1.6 and ((public(c.isOnGCD) and c.isOnGCD==true)
+   or ((not public(c.isOnGCD) or c.isOnGCD==nil) and matchesGCD(c.startTime,c.duration)))
   if gcd then
    if stop>finish then
     finish,length=stop,c.duration
@@ -984,7 +1008,7 @@ local function syncMini()
   db.icon=db.icon or {minimapPos=math.deg(db.minimapAngle or math.rad(220))%360}
   db.icon.hide=db.minimap==false
   work.launcher=broker:NewDataObject(name,{
-   type='launcher',label='Forever Next Shot',icon='Interface/Icons/Ability_Hunter_CriticalShot',
+   type='launcher',label='Forever Next Shot',icon=work.logo,
    OnClick=work.toggleSettings,
    OnTooltipShow=function(tip) tip:AddLine('Forever Next Shot'); tip:AddLine('Click for settings. Drag to move.') end,
   })
@@ -1596,6 +1620,10 @@ local function updateDisplay()
  if edit then previewIcon(); return end
  -- Cache player buffs before combat, even if the target HUD is hidden.
  scanBuffs()
+ -- Secrecy can outlast lockdown without another player UNIT_AURA.
+ if not buffsScanned and (trueshotID or aspectID) and not combat and now()<(work.buffRetryUntil or 0) then
+  work.wake(now()+.5)
+ end
  work.dead=read(UnitIsDeadOrGhost,'target')==true
  if not UnitExists('target') or read(UnitCanAttack,'player','target')~=true or work.dead or (db.combat and not combat) then
   F:Hide()
@@ -1712,6 +1740,7 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
  elseif event=='PLAYER_REGEN_ENABLED' or event=='PLAYER_REGEN_DISABLED' or event=='PLAYER_ENTERING_WORLD' then
   if event=='PLAYER_REGEN_ENABLED' then
    work.targetRetryUntil=now()+3
+   work.buffRetryUntil=now()+5
    work.logChange('combat ended')
   end
   work.lastSnapshot=nil
@@ -1742,6 +1771,13 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
  elseif event=='PLAYER_TOTEM_UPDATE' then
   nextScan=0
  elseif event=='SPELL_RANGE_CHECK_UPDATE' then
+  -- Other addons register their own spells. A known shot's range only
+  -- affects its tint. Keep the fallback for anonymous range changes.
+  if public(unit) and type(unit)=='number' then
+   if not work.ranges[unit] and not byID[unit] then return end
+   work.queue()
+   return
+  end
   wipe(work.auras)
  elseif event=='PLAYER_TARGET_CHANGED' then
   if InCombatLockdown() and not UnitExists('target') then work.logChange('target cleared') end
@@ -1781,13 +1817,16 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   local k=key=='multi' and 'aimed' or key
   local s=spells[k]
   if s then
+   -- A cast can be the first evidence of a shot on a fresh combat login.
+   -- Multi-Shot shares Aimed's timer but does not prove Aimed is learned.
+   if key==k and not s.known then
+    s.known,s.id=true,id
+    if k~='mark' and k~='sting' then work.castRanks[k]={id=id,expires=now()+s[3]} end
+    if InCombatLockdown() then pendingResolve=true end
+    if k=='sniper' or k=='hawk' then work.selectProfile() end
+   end
    if k=='sting' or k=='mark' then
     work.castRanks[k]={id=id,expires=now()+s[3]}
-    -- A successful cast proves this rank is learned even during lockdown.
-    if not s.known then
-     s.known,s.id=true,id
-     if InCombatLockdown() then pendingResolve=true end
-    end
     work.logChange('cast '..k..(InCombatLockdown() and '' or ' before combat')..
      (sent and sent.epoch~=epoch and ' after target switch' or ''))
     local key
@@ -1867,7 +1906,7 @@ panel:SetSize(696,498)
 local settingsTitle='Forever Next Shot - Options'
 if panel.SetTitle then panel:SetTitle(settingsTitle)
 elseif panel.TitleText then panel.TitleText:SetText(settingsTitle) end
-local portraitIcon=read(C_Spell.GetSpellTexture,spells.arcane.id) or 132218
+local portraitIcon=work.logo
 if panel.SetPortraitToAsset then panel:SetPortraitToAsset(portraitIcon)
 elseif panel.SetPortraitToTexture then panel:SetPortraitToTexture(portraitIcon)
 elseif panel.portrait then panel.portrait:SetTexture(portraitIcon) end
