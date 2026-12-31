@@ -34,6 +34,7 @@ function CreateFrame(kind,name,layer,template,level)
  obj.SetDesaturated=function(self,value) self.gray=value end
  obj.SetText=function(self,value)
   self.textValue=value
+  if type(kind)=='table' and kind.anchor then kind.lastText=value end
   if type(kind)=='table' and kind.parent and type(kind.parent)=='table' and kind.parent.template=='InsetFrameTemplate' then
    kind.caption=value
   end
@@ -538,6 +539,27 @@ assert(slot.text.textValue=='14')
 t=finish; event('SPELL_UPDATE_COOLDOWN'); pending()
 assert(slot.icon.saturationLoss==0)
 assert(slot.text.textValue=='Ready')
+do
+ local saved=C_Spell.GetSpellCooldown
+ C_Spell.GetSpellCooldown=function() return {isActive=true,isOnGCD=true,startTime=t,duration=1.5} end
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(left.timer.textValue=='' and right.timer.textValue=='' and slot.text.textValue=='','GCD flashed shot numbers')
+ assert(slot.icon.saturationLoss==.5,'Sniper lost GCD feedback')
+ C_Spell.GetSpellCooldown=noop
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(slot.text.textValue=='','missing data advertised Sniper ready')
+ C_Spell.GetSpellCooldown=saved
+ event('UNIT_SPELLCAST_SUCCEEDED','player','sniper-cast',1310786)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','multi-cast',25294); pending()
+ assert(slot.text.textValue=='15' and right.timer.textValue=='6','stale readiness erased fresh casts')
+ C_Spell.GetSpellCooldown=function() return {isActive='SECRET',startTime='SECRET',duration='SECRET'} end
+ t=t+1.1
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(slot.text.textValue=='14' and right.timer.textValue=='5','restricted cooldown erased cast estimates')
+ C_Spell.GetSpellCooldown=saved
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(slot.text.textValue=='Ready' and right.timer.textValue=='','cooldown reset ignored')
+end
 assert(not ForeverNextShotDB.profiles.mm.order and not ForeverNextShotDB.profiles.mm.auto)
 SlashCmdList.FOREVERNEXTSHOT('toggle arcane')
 assert(not left.shown and right.shown and f.width==64 and sniper.shown)
@@ -570,7 +592,7 @@ do
  event('UNIT_SPELLCAST_SUCCEEDED','player','hawk-two',1293526)
  assert(row.slots[2].shown and row.slots[2].text.textValue=='18 s','second Hawk missing on cast')
  t=t+2
- row.scripts.OnUpdate(row,2)
+ f.scripts.OnUpdate(f,2)
  local function checkBoth()
   assert(row.slots[1].shown and row.slots[1].text.textValue=='10 s','older Hawk countdown lost')
   assert(row.slots[2].shown and row.slots[2].text.textValue=='16 s','newer Hawk countdown lost')
@@ -583,11 +605,21 @@ do
   checkBoth()
  end
  GetTotemInfo=nil
+ t=first+12.25
+ SlashCmdList.FOREVERNEXTSHOT('grace 0')
+ assert(left.icon.texture==1293526,'strict grace allowed late Arcane')
+ SlashCmdList.FOREVERNEXTSHOT('grace 0.5')
+ assert(left.icon.texture==14287,'half-second grace rejected Arcane')
+ t=first+12.75
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(left.icon.texture==1293526,'half-second grace allowed late Arcane')
+ SlashCmdList.FOREVERNEXTSHOT('grace 1')
+ assert(left.icon.texture==14287,'original grace behavior changed')
  t=first+18.1
  event('PLAYER_TOTEM_UPDATE'); pending()
  assert(row.shown and row.slots[1].text.textValue=='6 s' and not row.slots[2].shown,'second Hawk lost after first expiry')
  t=first+24.1
- row.scripts.OnUpdate(row,6)
+ f.scripts.OnUpdate(f,6)
  assert(not row.shown,'expired Hawk still visible')
  pending()
 end
@@ -684,12 +716,20 @@ click('Use Marksmanship for gameplay')
 assert(db.specMode=='mm' and db.spec=='mm')
 assert(options['Arcane Shot'].shown and options['Sniper Shot cooldown'].shown)
 assert(not options['Summon Hawk'].shown and not options['Auto fallback'])
+assert(not options['0.5 s'].shown,'Hawk grace visible in MM')
 assert(options['Aimed Shot'].shown and options['Show Mark and Sting timers'].shown)
 for _,b in ipairs(buttons) do
  assert(b.textValue~='Up' and b.textValue~='Down' and b.textValue~='Reset order')
 end
 click('Beast Mastery')
 assert(db.specMode=='mm' and db.spec=='mm','editing changed the manual HUD')
+assert(options['1 s (default)'].shown and options['1 s (default)']:GetChecked())
+for i,label in ipairs({'0 s (strict)','0.5 s','1 s (default)'}) do
+ local choice=options[label]
+ choice.scripts.OnClick(choice)
+ assert(db.profiles.bm.hawkGrace==(i-1)/2 and choice:GetChecked(),'BM grace choice failed')
+ assert(options['0.5 s']:GetChecked()==(i==2) and not db.profiles.mm.hawkGrace,'grace did not stay exclusive to BM')
+end
 click('Use Beast Mastery for gameplay')
 assert(db.specMode=='bm' and db.spec=='bm')
 assert(options['Summon Hawk'].shown and options['Hawk timers'].shown)
@@ -850,8 +890,15 @@ assert(not buff.shown)
 -- Time and the GCD must not change ready badges.
 local burst,trap
 for _,frame in ipairs(frames) do
- if frame.anchor=='TOPRIGHT' and frame.point=='TOPLEFT' then burst=frame end
+ if frame.anchor=='TOPRIGHT' and frame.point=='TOPLEFT' then
+  assert(frame.relative==f and not burst,'extra cooldown badge')
+  burst=frame
+ end
  if frame.anchor=='BOTTOMRIGHT' and frame.point=='BOTTOMLEFT' then trap=frame end
+end
+local function splitShows(first,second)
+ local a,b=burst.halves[1].art,burst.halves[2].art
+ return burst.shown and burst.split and a.shown and b.shown and a.texture==first and b.texture==second
 end
 local gcd,real,used=0,false,false
 C_SpellBook.IsSpellKnown=function(id) return id==19574 or id==3045 or id==13809 or id==1499 or id==20904 end
@@ -870,17 +917,24 @@ function GetInventoryItemTexture() return 456 end
 function GetInventoryItemCooldown() return t,real and 60 or gcd,1 end
 function InCombatLockdown() return false end
 event('SPELLS_CHANGED'); pending()
-assert(burst.shown and burst.badgeTexture==19574 and trap.shown,'initial readiness')
+assert(splitShows(19574,3045) and trap.shown,'initial readiness')
+assert(burst.splitRound==false,'square split mask missing')
+assert(burst.halves[1].mask.texture:match('CooldownSplitSquare$') and burst.halves[2].mask.texture:match('CooldownSplitSquareLower$'))
+db.roundIcons=true
+event('SPELL_UPDATE_COOLDOWN'); pending()
+assert(burst.splitRound and splitShows(19574,3045),'round split mask missing')
+assert(burst.halves[1].mask.texture:match('CooldownSplit$') and burst.halves[2].mask.texture:match('CooldownSplitLower$'))
+db.roundIcons=false
 function InCombatLockdown() return true end
 gcd=1.5
 for i=1,3 do
  event('SPELL_UPDATE_COOLDOWN'); pending()
- assert(burst.shown and burst.badgeTexture==19574 and trap.shown and trap.badgeTexture==1499,'badge changed on tick '..i)
+ assert(splitShows(19574,3045) and trap.shown and trap.badgeTexture==1499,'badge changed on tick '..i)
  t=t+2.1
 end
 used=true
 event('SPELL_UPDATE_COOLDOWN'); pending()
-assert(burst.badgeTexture==3045 and trap.badgeTexture==13809,'badges did not switch after use')
+assert(splitShows(3045,456) and trap.badgeTexture==13809,'badges did not switch after use')
 used=false
 real=true
 event('SPELL_UPDATE_COOLDOWN'); pending()
@@ -892,6 +946,52 @@ real=false
 gcd=0
 event('SPELL_UPDATE_COOLDOWN'); pending()
 assert(burst.shown and trap.shown,'badges did not return after cooldown')
+do
+ function InCombatLockdown() return false end
+ local start=t
+ C_Spell.GetSpellCooldown=function(id)
+  if id==3045 then return {isActive=t<start+8,startTime=start,duration=8} end
+  return {isActive=false}
+ end
+ function GetInventoryItemID(_,index) return index end
+ function GetInventoryItemTexture(_,index) return 500+index end
+ function GetInventoryItemCooldown() return start,10,1 end
+ for _,spec in ipairs({'mm','bm'}) do
+  start=t
+  SlashCmdList.FOREVERNEXTSHOT(spec)
+  local profile=db.profiles[spec]
+  for _,key in ipairs({'arcane','aimed','hawk','sniper','mark','sting','traps','wrath'}) do profile[key]=false end
+  profile.rapid,profile.trinkets=true,true
+  event('SPELLS_CHANGED'); pending()
+  assert(not f.shown and not burst.shown,'early warning outside 3s window')
+  local wake=timers[#timers]
+  assert(not wake.canceled and math.abs(wake.delay-5)<.01,'missing advance warning wake')
+  t=t+wake.delay; wake.fn(); pending()
+  assert(f.shown and burst.shown and burst.badgeTexture==3045 and burst.lastText=='3' and burst.brightness<1,'no upcoming Rapid Fire')
+  profile.burstWarning=false
+  event('SPELL_UPDATE_COOLDOWN'); pending()
+  assert(not f.shown,'disabled warning still visible')
+  wake=timers[#timers]
+  assert(math.abs(wake.delay-3)<.01,'missing cooldown-only expiry wake')
+  t=t+wake.delay; wake.fn(); pending()
+  assert(f.shown and burst.shown and burst.brightness==1 and not burst.split and not burst.halves[1].art.shown and not burst.halves[2].art.shown,'cooldown-only HUD or shared lockout')
+  t=start+10.1
+  event('BAG_UPDATE_COOLDOWN'); pending()
+  assert(splitShows(3045,513),'trinket not visible beside Rapid')
+  profile.rapid=false
+  event('SPELL_UPDATE_COOLDOWN'); pending()
+  assert(splitShows(513,514),'dual trinket order')
+  profile.doubleBurst=false
+  event('SPELL_UPDATE_COOLDOWN'); pending()
+  assert(burst.shown and burst.badgeTexture==513 and not burst.split and not burst.halves[1].art.shown and not burst.halves[2].art.shown,'single badge setting')
+  profile.trinkets,profile.rapid,profile.burstWarning=false,true,true
+  local saved=C_Spell.GetSpellCooldown
+  C_Spell.GetSpellCooldown=function() return {isActive=true,startTime='SECRET',duration='SECRET'} end
+  event('SPELL_UPDATE_COOLDOWN'); pending()
+  assert(not burst.shown,'restricted cooldown generated a warning')
+  C_Spell.GetSpellCooldown=saved
+ end
+end
 -- Start with fresh addon locals, as on /reload. No second target or spell
 -- change event should be needed to start the first Sting countdown.
 do

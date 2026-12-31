@@ -207,6 +207,7 @@ local function resolve()
  local book=C_SpellBook
  if not book then return end
  local bank=Enum.SpellBookSpellBank.Player
+ work.iconGeneration=(work.iconGeneration or 0)+1
  local learned,excluded,selected={},{},{}
  work.indexRanks()
  localized={}
@@ -282,38 +283,61 @@ end
 -- Keep the original interval so a swipe starts at the correct angle even
 -- when a shot first becomes visible partway through its cooldown.
 local durations,swipeStarts,swipeLengths={},{},{}
+-- Badges advertise personal readiness. Match both timestamps when an
+-- item or older spell API does not explicitly identify the global cooldown.
+local function matchesGCD(start,duration)
+ if not public(start) or not public(duration) or type(start)~='number'
+  or type(duration)~='number' or duration<=0 or start+duration<=now() then return false end
+ local gcd=read(C_Spell.GetSpellCooldown,61304)
+ return gcd and public(gcd.startTime) and public(gcd.duration)
+  and gcd.startTime==start and gcd.duration==duration
+end
+work.gcdOnly,work.confirmAfter={},{}
 local function cooldown(k)
  local s=spells[k]
  local c=read(C_Spell.GetSpellCooldown,s.id)
- work.unknown[k]=nil
+ local time=now()
+ work.unknown[k],work.gcdOnly[k]=nil,nil
  if c and public(c.isEnabled) and (c.isEnabled==false or c.isEnabled==0) then
   work.unknown[k]=true
   return math.huge
  end
- if c and public(c.isActive) and c.isActive==false then
+ local finish=ends[k] or 0
+ local length=durations[k] or s[3]
+ local readable=c and public(c.startTime) and public(c.duration)
+  and type(c.startTime)=='number' and type(c.duration)=='number'
+ local inactive=c and public(c.isActive) and c.isActive==false
+ local confirming=(work.confirmAfter[k] or 0)>time and finish>time
+ if confirming then work.wake(work.confirmAfter[k]) end
+ if inactive and not confirming then
   ends[k],durations[k]=nil,nil
   return 0
  end
- local finish=ends[k] or 0
- local length=durations[k] or s[3]
- if c and public(c.startTime) and public(c.duration) and type(c.startTime)=='number' and type(c.duration)=='number' then
+ if readable and not inactive then
   local stop=c.startTime+c.duration
-  if c.duration==0 or c.duration>1.6 then
-   finish=c.duration==0 and 0 or stop
-   length=c.duration
-   ends[k],durations[k]=finish,length
-  elseif stop>finish then
-   -- Show the GCD without overwriting a longer cast-based estimate.
-   finish,length=stop,c.duration
+  local gcd=c.duration>0 and ((public(c.isOnGCD) and c.isOnGCD==true)
+   or ((not public(c.isOnGCD) or c.isOnGCD==nil) and c.duration<=1.6 and matchesGCD(c.startTime,c.duration)))
+  if gcd then
+   if stop>finish then
+    finish,length=stop,c.duration
+    work.gcdOnly[k]=true
+   end
+  elseif not confirming or (c.duration>1.6 and stop>time) then
+   if c.duration>1.6 or c.duration==0 or finish<=time then
+    finish=c.duration==0 and 0 or stop
+    length=c.duration
+    ends[k],durations[k]=finish,length
+   end
   end
  end
- if c and public(c.isActive) and c.isActive==true and finish<=now() then
+ -- Unknown timing is never evidence of readiness. Preserve live estimates.
+ if finish<=time and (not readable or (public(c.isActive) and c.isActive==true)) then
   work.unknown[k]=true
   return math.huge
  end
  work.wake(finish)
  swipeStarts[k],swipeLengths[k]=finish-length,length
- return math.max(0,finish-now())
+ return math.max(0,finish-time)
 end
 local function enabled(k) return db.profiles[work.profile()][k]~=false end
 local function shotDelay(k,rangePreview)
@@ -621,6 +645,23 @@ local function cornerBadge(anchor)
  return frame,work.smallIcon(frame)
 end
 local badge,badgeIcon=cornerBadge('TOPRIGHT')
+-- The masks leave a narrow diagonal gap exposing the existing gold rim.
+-- Shift each crop slightly toward the center of its visible half.
+badge.halves={}
+for i=1,2 do
+ local art=badge:CreateTexture(nil,'ARTWORK')
+ art:SetPoint('TOPLEFT',badge,'TOPLEFT',1,-1)
+ art:SetPoint('BOTTOMRIGHT',badge,'BOTTOMRIGHT',-1,1)
+ local offset=i==1 and .065 or -.065
+ art:SetTexCoord(.07+offset,.93+offset,.07+offset,.93+offset)
+ local mask=badge:CreateMaskTexture()
+ mask:SetAllPoints(art)
+ art:Hide()
+ badge.halves[i]={art=art,mask=mask}
+end
+work.soonText=badge:CreateFontString(nil,'OVERLAY','GameFontNormal')
+work.soonText:SetPoint('CENTER')
+work.soonText:SetShadowOffset(1,-1)
 local buffBadge,buffIcon=cornerBadge('TOPLEFT')
 local function updateBuffBadge()
  local id
@@ -639,15 +680,6 @@ local function offCooldown(start,duration)
  return public(start) and public(duration) and type(start)=='number' and type(duration)=='number'
   and (duration==0 or start+duration<=now())
 end
--- Badges advertise personal readiness. Match both timestamps when an
--- item or older spell API does not explicitly identify the global cooldown.
-local function matchesGCD(start,duration)
- if not public(start) or not public(duration) or type(start)~='number'
-  or type(duration)~='number' or duration<=0 or start+duration<=now() then return false end
- local gcd=read(C_Spell.GetSpellCooldown,61304)
- return gcd and public(gcd.startTime) and public(gcd.duration)
-  and gcd.startTime==start and gcd.duration==duration
-end
 local function spellStatus(cd)
  if not cd then return false,'cooldown unavailable' end
  if public(cd.isEnabled) and (cd.isEnabled==false or cd.isEnabled==0) then return false,'inactive' end
@@ -662,36 +694,116 @@ local function spellStatus(cd)
  if not public(cd.isEnabled) then return false,'restricted' end
  return offCooldown(cd.startTime,cd.duration)
 end
+-- Schedule only readable deadlines. The ordinary HUD timer coalesces them.
+function work.finish(start,duration)
+ if public(start) and public(duration) and type(start)=='number' and type(duration)=='number'
+    and duration>0 and start+duration>now() then return start+duration end
+end
 local function readySpell(id)
- return spellStatus(read(C_Spell.GetSpellCooldown,id))
+ local cd=read(C_Spell.GetSpellCooldown,id)
+ local ready,state=spellStatus(cd)
+ if ready then return true end
+ if cd and state~='inactive' and state~='restricted' then
+  local finish=work.finish(cd.startTime,cd.duration)
+  work.wake(finish)
+  if finish and cd.duration>1.6 then return false,finish end
+ end
+ return false
 end
 local function burstIcon(key)
  local id=burstIDs[key]
  if not id or not enabled(key) then return end
- if not readySpell(id) then return end
- if read(C_Spell.IsSpellUsable,id)==false then return end
- return read(C_Spell.GetSpellTexture,id)
+ local ready,finish=readySpell(id)
+ if not ready and not finish then return end
+ if ready and read(C_Spell.IsSpellUsable,id)==false then return end
+ return read(C_Spell.GetSpellTexture,id),finish
 end
-local function trinketIcon(slot)
+local function trinketIcon(slot,preview)
  local id=read(GetInventoryItemID,'player',slot)
  if not id or not read(C_Item and C_Item.GetItemSpell or GetItemSpell,id) then return end
  if not GetInventoryItemCooldown then return end
  local start,duration,active=GetInventoryItemCooldown('player',slot)
  if not public(active) or (active~=1 and active~=true) then return end
- if not offCooldown(start,duration) and not matchesGCD(start,duration) then return end
+ if not offCooldown(start,duration) and not matchesGCD(start,duration) then
+  if preview then
+   local finish=work.finish(start,duration)
+   work.wake(finish)
+   if finish and duration>1.6 then return read(GetInventoryItemTexture,'player',slot),finish end
+  end
+  return
+ end
  local usable=C_Item and C_Item.IsUsableItem or IsUsableItem
  if usable and read(usable,id)~=true then return end
  return read(GetInventoryItemTexture,'player',slot)
 end
--- Show the first ready ability or item in priority order.
-local function updateBadge()
- local icon=burstIcon('wrath') or burstIcon('rapid')
- if not icon and enabled('trinkets') then
-  icon=trinketIcon(13) or trinketIcon(14)
+function work.offerBurst(icon,finish)
+ if not icon then return end
+ if finish then
+  if not work.soonAt or finish<work.soonAt then work.soonAt,work.soonIcon=finish,icon end
+ elseif not work.primary then work.primary=icon
+ else work.secondary=icon end
+end
+function work.paintBurst(primary,secondary,soon)
+ if not primary then
+  if badge:IsShown() then badge:Hide() end
+  return
  end
- if not icon then badge:Hide(); return end
- badgeIcon:SetTexture(icon)
- badge:Show()
+ local split=not not secondary
+ if badge.split~=split then
+  badgeIcon:SetShown(not split)
+  for _,half in ipairs(badge.halves) do half.art:SetShown(split) end
+  badge.split=split
+ end
+ if split then
+  local round=db.roundIcons==true
+  if badge.splitRound~=round then
+   -- Use full masks; some clients ignore subregions and reversed mask UVs.
+   local path='Interface/AddOns/ForeverNextShot/CooldownSplit'..(round and '' or 'Square')
+   for i,half in ipairs(badge.halves) do
+    if badge.splitRound~=nil then half.art:RemoveMaskTexture(half.mask) end
+    half.mask:SetTexture(path..(i==1 and '' or 'Lower'),'CLAMPTOBLACKADDITIVE','CLAMPTOBLACKADDITIVE')
+    half.art:AddMaskTexture(half.mask)
+   end
+   badge.splitRound=round
+  end
+  for i,half in ipairs(badge.halves) do
+   local icon=i==1 and primary or secondary
+   if half.icon~=icon then half.art:SetTexture(icon); half.icon=icon end
+  end
+ else
+  if badge.burstTexture~=primary then badgeIcon:SetTexture(primary); badge.burstTexture=primary end
+  local brightness=soon and .42 or 1
+  if badge.brightness~=brightness then
+   badgeIcon:SetVertexColor(brightness,brightness,brightness)
+   badge.brightness=brightness
+  end
+ end
+ if not badge:IsShown() then badge:Show() end
+end
+local function updateBadge()
+ work.primary,work.secondary,work.soonAt,work.soonIcon=nil,nil,nil,nil
+ work.offerBurst(burstIcon('wrath'))
+ local pair=enabled('doubleBurst')
+ if pair or not work.primary then work.offerBurst(burstIcon('rapid')) end
+ if enabled('trinkets') then
+  for slot=13,14 do
+   if work.secondary or (work.primary and not pair) then break end
+   work.offerBurst(trinketIcon(slot,true))
+  end
+ end
+ local soon=false
+ if not work.primary and work.soonAt and enabled('burstWarning') then
+  local remaining=work.soonAt-now()
+  if remaining>3 then work.wake(work.soonAt-3)
+  elseif remaining>0 then
+   soon=true
+   work.primary=work.soonIcon
+   work.countdown(work.soonText,remaining,1)
+  end
+ end
+ work.soonText:SetShown(soon)
+ work.paintBurst(work.primary,work.secondary,soon)
+ return work.primary~=nil
 end
 -- Two halves meet behind the opaque icon. Fade outward without animation.
 local glowLayers={}
@@ -839,6 +951,13 @@ function work.addPool(slot)
 end
 
 -- Range takes priority. Only an explicit power failure gets the blue pool.
+function work.setSpellIcon(slot,id)
+ if slot.displayID==id and slot.iconGeneration==work.iconGeneration then return end
+ slot.iconGeneration=work.iconGeneration
+ local texture=read(C_Spell.GetSpellTexture,id)
+ slot.icon:SetTexture(texture or 134400)
+ slot.displayID=texture and id or nil
+end
 function work.paintShot(slot,id,delay,preview)
  local outside=not preview and read(C_Spell.IsSpellInRange,id,'target')==false
  local mana,blocked=false,outside
@@ -848,7 +967,7 @@ function work.paintShot(slot,id,delay,preview)
   blocked=mana or (public(usable) and usable==false)
  end
  local icon=slot.icon
- icon:SetTexture(read(C_Spell.GetSpellTexture,id) or 134400)
+ work.setSpellIcon(slot,id)
  if icon.SetDesaturation then
   icon:SetDesaturation((outside or mana) and 1 or delay>0 and .5 or 0)
  else
@@ -1039,9 +1158,9 @@ local function activeHawks()
 end
 local function arcaneWindow(delay)
  -- Two 18s Hawks summoned 6s apart leave 6s at the normal filler slot.
- -- Allow one second of drift before reserving this cast for a refresh.
+ -- Playtest the allowed drift before reserving this cast for a refresh.
  if activeHawks()<2 or not firstExpiry then return false end
- local cutoff=firstExpiry-spells.hawk[3]+1
+ local cutoff=firstExpiry-spells.hawk[3]+(db.profiles.bm.hawkGrace or 1)
  work.wake(cutoff+.01)
  return now()+delay<=cutoff
 end
@@ -1058,7 +1177,7 @@ local function paintTile(tile,k,preview)
  end
  work.paintShot(tile,s.id,delay,preview)
  tile.swipe(source,delay)
- work.countdown(tile.timer,delay<math.huge and delay or 0,1)
+ work.countdown(tile.timer,not work.gcdOnly[source] and delay<math.huge and delay or 0,1)
  tile.name:SetText(db.labels and not preview and (k=='hawk' and 'Hawk' or k=='arcane' and 'Arcane' or 'Aimed') or '')
  tile:Show()
 end
@@ -1136,7 +1255,15 @@ local function previewBadges()
   frame:Show()
  end
  sample(buffBadge,buffIcon,samples.buffs,'Interface/Icons/Ability_TrueShot')
- sample(badge,badgeIcon,samples.cooldowns,'Interface/Icons/Ability_Hunter_RunningShot')
+ work.soonText:Hide()
+ local first,second
+ for _,entry in ipairs(samples.cooldowns) do
+  if enabled(entry[1]) then
+   if not first then first=entry[2] else second=entry[2]; break end
+  end
+ end
+ work.paintBurst(first or 'Interface/Icons/Ability_Hunter_RunningShot',enabled('doubleBurst') and second,false)
+ badge:SetAlpha(first and 1 or .5)
  sample(trapBadge,trapIcon,samples.traps,'Interface/Icons/Spell_Frost_FreezingBreath')
  glow(enabled('mark'),enabled('sting'))
 end
@@ -1186,9 +1313,12 @@ local function paintSniper(preview)
  local gap=work.timerGap(size,scale)
  local paired=leftTile:IsShown() and rightTile:IsShown()
  local offset=not paired and enabled('debuffTimers') and (leftTile:IsShown() or rightTile:IsShown()) and -32*scale or 0
- sniperRow:SetScale(scale)
- sniperRow:ClearAllPoints()
- sniperRow:SetPoint('TOP',F,'BOTTOMLEFT',(size/2+offset)/scale,-gap/scale)
+ if sniperRow.scale~=scale or sniperRow.size~=size or sniperRow.offset~=offset or sniperRow.gap~=gap then
+  sniperRow:SetScale(scale)
+  sniperRow:ClearAllPoints()
+  sniperRow:SetPoint('TOP',F,'BOTTOMLEFT',(size/2+offset)/scale,-gap/scale)
+  sniperRow.scale,sniperRow.size,sniperRow.offset,sniperRow.gap=scale,size,offset,gap
+ end
  local slot=sniperRow.slots[1]
  local id=spells.sniper.id
  local delay=preview and 0 or cooldown('sniper')
@@ -1197,7 +1327,7 @@ local function paintSniper(preview)
  if preview then
   slot.text:SetTextColor(1,1,1)
   slot.text:SetText('8')
- elseif delay>0 and delay<math.huge then
+ elseif delay>0 and delay<math.huge and not work.gcdOnly.sniper then
   slot.text:SetTextColor(1,1,1)
   work.countdown(slot.text,delay,1)
  elseif delay>0 or blocked then
@@ -1219,7 +1349,7 @@ local function paintDebuff(slot,k,active,expires,estimated)
   if remaining>=60 then value=string.format('%d:%02d',math.floor(remaining/60),remaining%60)
   else value=remaining..' s' end
  end
- slot.icon:SetTexture(read(C_Spell.GetSpellTexture,spells[k].id) or 134400)
+ work.setSpellIcon(slot,spells[k].id)
  -- Route restricted aura durations straight into a native countdown widget.
  local entry=work.auras[k]
  if estimated and entry and entry.instance and C_UnitAuras and C_UnitAuras.GetAuraDuration then
@@ -1326,17 +1456,12 @@ local function targetReminders()
  work.lastReminderPaint=now()
  return mark and not marked and not work.auras.mark.unknown,sting and not stung and not work.auras.sting.unknown
 end
--- Only watch the current pull. The normal HUD timer handles each second;
--- redraw the reminders independently if a full HUD refresh stalls.
-function work.checkReminders(self)
- local time=now()
- if work.watchEpoch~=epoch or (editing and not InCombatLockdown()) then
-  self:SetScript('OnUpdate',nil)
-  return
- end
- if time<(work.lastReminderPaint or 0)+1.1 and time<work.watchUntil then return end
- if time>=work.watchUntil then self:SetScript('OnUpdate',nil) end
- glow(targetReminders())
+-- Both fallback paths share one throttled check, active only while needed.
+function work.watch()
+ if work.watching then return end
+ work.watching=true
+ work.elapsed=0
+ F:SetScript('OnUpdate',work.checkReminders)
 end
 function work.paintCast(k,record)
  if not F:IsShown() or not enabled(k) or (editing and not InCombatLockdown()) then return end
@@ -1345,13 +1470,14 @@ function work.paintCast(k,record)
  -- The cast record and both visual indicators must change in the same event.
  work.watchEpoch=epoch
  work.watchUntil=math.max(record.sting or 0,record.mark or 0)
- F:SetScript('OnUpdate',work.checkReminders)
+ work.watch()
  if k=='sting' then glow(lastRed,false) else glow(false,lastGreen) end
  if positionDebuffs() then
   paintDebuff(debuffs.slots[k=='sting' and 2 or 1],k,true,expiry,true)
  end
 end
 local function paintHawks(preview)
+ work.hawkCheck=nil
  if work.profile()~='bm' or not enabled('hawkCount') or not leftTile:IsVisible() then
   hawkRow:Hide()
   return
@@ -1384,12 +1510,29 @@ local function paintHawks(preview)
   end
  end
  work.hawkCheck=not preview and math.min(nextScan,t+1.05) or nil
+ if work.hawkCheck then work.watch() end
  hawkRow:Show()
 end
--- Keep the visible row ticking if the full HUD refresh is delayed.
-hawkRow:SetScript('OnUpdate',function()
- if work.hawkCheck and now()>=work.hawkCheck then paintHawks(false) end
-end)
+function work.checkReminders(self,elapsed)
+ work.elapsed=work.elapsed+elapsed
+ if work.watchEpoch~=epoch then work.watchUntil=nil end
+ if work.elapsed<.1 and (work.watchUntil or work.hawkCheck) then return end
+ work.elapsed=0
+ local time=now()
+ if (editing or positioning) and not InCombatLockdown() then
+  work.watchUntil,work.hawkCheck=nil,nil
+ else
+  if work.watchUntil and (time>=(work.lastReminderPaint or 0)+1.1 or time>=work.watchUntil) then
+   if time>=work.watchUntil then work.watchUntil=nil end
+   glow(targetReminders())
+  end
+  if work.hawkCheck and time>=work.hawkCheck then paintHawks(false) end
+ end
+ if not work.watchUntil and not work.hawkCheck then
+  self:SetScript('OnUpdate',nil)
+  work.watching=false
+ end
+end
 local function previewIcon()
  local pair=showTiles(true)
  paintSniper(true)
@@ -1435,11 +1578,11 @@ local function updateDisplay()
  local red,green=targetReminders()
  glow(red,green)
  logDebuffs(enabled('mark') and spells.mark.known,enabled('sting') and spells.sting.known)
- updateBadge()
+ local burstReady=updateBadge()
  local trapReady=updateTrapBadge()
  if hasTiles then return end
  local timerVisible=debuffs:IsShown() and (debuffs.slots[1]:IsShown() or debuffs.slots[2]:IsShown())
- if trapReady or sniperVisible or needsBuff or red or green or timerVisible then
+ if burstReady or trapReady or sniperVisible or needsBuff or red or green or timerVisible then
   border:SetAlpha(.25)
   F:Show()
  else F:Hide() end
@@ -1617,11 +1760,15 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
      duration=cd.duration
      if public(cd.startTime) and type(cd.startTime)=='number' and cd.startTime>0 then start=cd.startTime end
     end
+    -- Success may precede the first updated cooldown snapshot.
+    work.confirmAfter[k]=now()+.2
     ends[k],durations[k]=start+duration,duration
     if k=='hawk' then
+     work.confirmAfter.arcane=work.confirmAfter.hawk
      ends.arcane,durations.arcane=ends.hawk,duration
     elseif k=='arcane' then
      hawkNext=true
+     work.confirmAfter.hawk=work.confirmAfter.arcane
      ends.hawk,durations.hawk=ends.arcane,duration
     end
    end
@@ -1787,7 +1934,7 @@ local function createSettings()
  end
  local function option(page,index,title,hint,get,set,profile)
   local c=CreateFrame('CheckButton',nil,pages[page],'UICheckButtonTemplate')
-  c:SetPoint('TOPLEFT',14,-52-(index-1)*62)
+  c:SetPoint('TOPLEFT',14,-52-(index-1)*(page=='Cooldowns' and 54 or 62))
   c:SetSize(32,32)
   c:SetHitRectInsets(0,-452,0,-18)
   text(c,36,9,title)
@@ -1831,14 +1978,33 @@ local function createSettings()
  setting('Cooldowns',2,'rapid','Rapid Fire','Show when Rapid Fire is ready.')
  setting('Cooldowns',3,'trinkets','On-use trinkets','Show equipped trinkets with a usable effect.')
  setting('Cooldowns',4,'traps','Traps','Show traps when available.')
+ setting('Cooldowns',5,'doubleBurst','Split cooldown icon','Show two ready abilities or trinkets in one diagonal badge.')
+ setting('Cooldowns',6,'burstWarning','Three-second warning','When none are ready, count down the next available cooldown.')
  option('Appearance',2,'Round icons','Use circular icons for both specializations.',
   function() return db.roundIcons==true end,function(v) db.roundIcons=v end)
  setting('Appearance',3,'hawkCount','Hawk timers','Show remaining summon times below the Hawk tile.','bm')
  option('Appearance',4,'Hide Blizzard Hawk row','Hide the default summon display.',
   function() return db.profiles.bm.hideBlizzardRow==true end,
   function(v) db.profiles.bm.hideBlizzardRow=v end,'bm')
+ local graceTitle=text(pages.Abilities,22,251,'Hawk grace period','GameFontNormal')
+ local graceHint=text(pages.Abilities,22,272,'How late Arcane Shot may delay the next Hawk refresh.','GameFontHighlightSmall')
+ for i,value in ipairs({0,.5,1}) do
+  local c=CreateFrame('CheckButton',nil,pages.Abilities,'UIRadioButtonTemplate')
+  c:SetPoint('TOPLEFT',22+(i-1)*143,-298)
+  c:SetSize(18,18)
+  c:SetHitRectInsets(0,-106,-4,-4)
+  text(c,24,2,({'0 s (strict)','0.5 s','1 s (default)'})[i])
+  c:SetScript('OnClick',function()
+   db.profiles.bm.hawkGrace=value
+   refresh()
+   update()
+  end)
+  rows[#rows+1]={control=c,profile='bm',get=function() return (db.profiles.bm.hawkGrace or 1)==value end}
+ end
  local function sync()
   local profile=work.editProfile()
+  graceTitle:SetShown(profile=='bm')
+  graceHint:SetShown(profile=='bm')
   selector:SetText(names[profile])
   status:SetText('|cffffd100Active HUD|r   '..names[db.spec])
   local manual=db.specMode~='auto'
@@ -1953,6 +2119,16 @@ work.toggleSettings=toggleSettings
 SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
  if not db then return end
  local cmd,arg=msg:match('^(%S*)%s*(.-)$'); cmd=cmd:lower()
+ if cmd=='grace' then
+  local value=tonumber(arg)
+  if value==0 or value==.5 or value==1 then
+   db.profiles.bm.hawkGrace=value
+   if editing then refresh() end
+   update()
+  elseif arg~='' then print('/fns grace 0 | 0.5 | 1'); return end
+  print('FNS Hawk refresh grace',db.profiles.bm.hawkGrace or 1,'seconds')
+  return
+ end
  if cmd=='history' then
   local rows=work.history
   if #rows==0 then print('FNS has no combat history yet.'); return end
@@ -1977,7 +2153,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    local detail=timing(cd.startTime,cd.duration,cd.isEnabled)
    return state and state~=detail and (state..' ('..detail..')') or detail
   end
-  print('FNS',work.profile(),'combat',InCombatLockdown(),'display',F:IsShown(),'badge',badge:IsShown(),'attackable target',read(UnitCanAttack,'player','target')==true)
+  print('FNS',work.profile(),'combat',InCombatLockdown(),'display',F:IsShown(),'badge',badge:IsShown(),'split',badge:IsShown() and badge.split or false,'warning',work.soonText:IsShown(),'attackable target',read(UnitCanAttack,'player','target')==true)
   for key,name in pairs({wrath='Bestial Wrath',rapid='Rapid Fire'}) do
    local id=burstIDs[key]
    local cd=id and read(C_Spell.GetSpellCooldown,id)
@@ -2013,7 +2189,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   elseif slot:IsShown() then
    display=slot.native and slot.native:IsShown() and 'native' or read(slot.text.GetText,slot.text) or 'blank'
   end
-  print('FNS 1.36.0 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none',
+  print('FNS 2.0.0-beta1 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none',
    'aura scan',work.canScan() and 'allowed' or 'restricted','target ID',currentGUID and 'known' or 'unknown',
    'cast ID',work.castSource or 'none','book',pendingResolve and 'deferred' or 'scanned',
    'SS timer',display,'green glow',lastGreen and 'on' or 'off')
@@ -2040,7 +2216,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if missing==nil then return 'unknown' end
    return missing and 'missing' or 'active'
   end
-  print('FNS 1.36.0',scanStatus)
+  print('FNS 2.0.0-beta1',scanStatus)
   print('Trueshot Aura',status('trueshot',trueshotID,missingTrueshot))
   print('Aspect of the Hawk',status('aspect',aspectID,missingAspect))
   if not enabled('sting') then print('Serpent Sting disabled')
@@ -2051,7 +2227,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  elseif cmd=='why' then
-  print('FNS 1.36.0',work.profile(),table.concat(tiles[work.profile()],' + '))
+  print('FNS 2.0.0-beta1',work.profile(),table.concat(tiles[work.profile()],' + '))
   if UnitExists('target') then
    local function status(k)
     return aura(k) and 'active' or work.auras[k].unknown and 'unknown' or 'missing'
@@ -2059,7 +2235,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    print('Mark',status('mark'),'Sting',status('sting'))
   end
   if work.profile()=='bm' then
-   print('Summon Hawk',spells.hawk.known and spells.hawk.id or 'not learned')
+   print('Summon Hawk',spells.hawk.known and spells.hawk.id or 'not learned','grace',db.profiles.bm.hawkGrace or 1)
    nextScan=0
    local n=activeHawks()
    print('Active Hawks',n,hawkSource,'first expiry',firstExpiry and ('%.1fs'):format(firstExpiry-now()) or 'unknown')

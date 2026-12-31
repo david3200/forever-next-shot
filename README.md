@@ -9,6 +9,14 @@ Forever Next Shot is a Hunter addon for **WoW Forever**. It puts shot cooldowns,
 
 With **Arcane Shot with two Hawks** enabled, the Hawk icon switches to Arcane Shot when both Hawks are active and there’s time to fit in a shot before the first Hawk expires. After you fire Arcane Shot, the icon returns to Summon Hawk.
 
+## V2 playtest
+
+Both profiles share one cooldown badge. When two cooldowns are ready, a gold diagonal separates the first (upper left) from the second (lower right). A single ready ability uses the full badge. The order is Bestial Wrath, Rapid Fire, upper trinket, then lower trinket. Holding one cooldown leaves the second visible. Holding two can still hide a third. If nothing is ready, a dim icon counts down the last three seconds of the next readable cooldown. The warning means **coming up**, not a prompt to wait. Toggle either feature separately under **Cooldowns**.
+
+In Marksmanship, Arcane and Aimed stay in place with Sniper below. A global cooldown alone shows a swipe without countdown digits. Sniper only shows **Ready** when the addon can verify readiness and the shot is usable.
+
+In **Beast Mastery ? Abilities**, use **Hawk grace period** to choose how much an Arcane Shot may delay the next Hawk refresh. Choose **0 s** for strict timing, **0.5 s** for a small allowance, or **1 s** for the original behavior. This only affects **Arcane Shot with two Hawks**.
+
 ## Installation
 
 1. Download the repository ZIP and extract it.
@@ -83,6 +91,8 @@ Under **Cooldowns**, choose which ready abilities and items to show, including B
 | `/fns labels` | Toggle shot names below the icons. |
 | `/fns combat` | Toggle combat-only visibility. |
 | `/fns minimap` | Toggle the minimap button. |
+| `/fns grace` | Show the BM Hawk timing allowance. Use `/fns grace 0`, `/fns grace 0.5`, or `/fns grace 1` for strict, half-second, or original one-second timing. |
+| `/fns cds` or `/fns why` | Inspect cooldown eligibility or the active shot display. |
 | `/fns hm` or `/fns ss` | Toggle the Hunter’s Mark or Serpent Sting reminder. |
 | `/fns history` | Show the latest 12 combat entries even without a target. Use `/fns history 2` for the preceding page. |
 | `/fns reset` | Restore the default HUD position and clear tracked timers. Saved preferences stay intact. |
