@@ -100,7 +100,7 @@ Check that you’re on a Hunter with a living, attackable target. To see the HUD
 
 **Why does a debuff look missing after I switch targets?**
 
-Hunter’s Mark counts from any hunter. Serpent Sting counts only from you. If the game blocks aura scans and the addon has no information for a debuff, its status is **unknown**. Its glow stays off while the addon retries. A recorded removal or an expired timer can still trigger a reminder.
+Hunter’s Mark counts from any hunter. Serpent Sting counts only from you. If the game blocks aura scans and the addon has no information for a debuff, its status is **unknown**. Its glow appears while the addon retries. Returning to a target with an active timer keeps that reminder hidden if the game provides a stable target ID. If the ID is hidden, switching back may show the reminder again.
 
 The HUD displays estimated and confirmed times in the same format. If you first see another hunter’s Mark with its duration hidden, the estimate can start at two minutes even if the Mark is older. The addon can restore timers when you return to a target with a stable target ID. Use `/fns debuffs` to check each debuff’s status.
 

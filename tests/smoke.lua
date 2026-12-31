@@ -18,6 +18,7 @@ function securecallfunction(fn,...) return fn(...) end
 local outlines,beads={},{}
 local frames,buttons,autoSpec={},{}
 local options={}
+local hawkSwipes={}
 function CreateFrame(kind,name,layer,template,level)
  local obj={GetParent=function() return kind end,shown=true,scripts={},SetScript=function(self,key,fn) self.scripts[key]=fn end,
  Show=function(self) self.shown=true end,Hide=function(self) self.shown=false end,
@@ -26,6 +27,12 @@ function CreateFrame(kind,name,layer,template,level)
  CreateTexture=CreateFrame,CreateFrame=CreateFrame,CreateMaskTexture=CreateFrame,CreateFontString=CreateFrame,CreateAnimationGroup=CreateFrame,CreateAnimation=CreateFrame,
  SetCooldownFromDurationObject=function(self,d) native=d end}
  obj.template,obj.parent=template,layer
+ if kind=='Cooldown' then
+  obj.SetDrawEdge=function(self,enabled)
+   if not enabled then hawkSwipes[#hawkSwipes+1]=self end
+  end
+  obj.SetSwipeTexture=function(self,path) self.swipePath=path end
+ end
  obj.SetTexture=function(self,value)
   self.texture=value
   if type(kind)=='table' and kind.anchor then kind.badgeTexture=value end
@@ -222,7 +229,7 @@ local function tracked(index)
  return state=='estimated' or state=='confirmed'
 end
 local function unknownTarget()
- return not outlines[1].shown and diagnostic(2)[4]=='unknown' and diagnostic(3)[4]=='unknown'
+ return outlines[1].shown and outlines[2].shown and diagnostic(2)[4]=='unknown' and diagnostic(3)[4]=='unknown'
 end
 
 -- Combat can hide the success ID and omit our debuffs from a nonempty list.
@@ -324,7 +331,7 @@ do
  switchTarget('during-dispel')
  event('UNIT_SPELLCAST_SUCCEEDED','player','dispelled',25295); pending()
  switchTarget('dispel')
- assert(not tracked(3) and not outlines[1].shown and outlines[2].shown and outlines[2].green,'late success resurrected Sting')
+ assert(not tracked(3) and outlines[1].shown and outlines[2].shown and outlines[2].green,'late success resurrected Sting')
  event('UNIT_SPELLCAST_SENT','player','SECRET','newcast',25295)
  event('UNIT_SPELLCAST_SUCCEEDED','player','newcast',25295); pending()
  assert(tracked(3),'dispel blocked a new application')
@@ -506,7 +513,7 @@ do
  C_Secrets.ShouldAurasBeSecret=function() return true end
  switchTarget('post-combat')
  event('PLAYER_REGEN_ENABLED'); pending()
- assert(unknownTarget(),'restricted post-combat scan produced a reminder')
+ assert(unknownTarget(),'restricted post-combat scan lost reminders')
  local retry=timers[#timers]
  assert(not retry.canceled and retry.delay<.51,'missing post-combat retry')
  C_Secrets.ShouldAurasBeSecret=function() return false end
@@ -595,12 +602,17 @@ end
 assert(not ForeverNextShotDB.profiles.mm.order and not ForeverNextShotDB.profiles.mm.auto)
 SlashCmdList.FOREVERNEXTSHOT('toggle aimed')
 assert(right.shown and not sniper.shown and left.icon.texture==1310786)
-C_Texture={GetAtlasInfo=noop}
+C_Texture={GetAtlasInfo=function(name)
+ if name=='CircleMask' then return {file='circle',leftTexCoord=0,topTexCoord=0,rightTexCoord=1,bottomTexCoord=1} end
+end}
 ForeverNextShotDB.roundIcons=true
 SlashCmdList.FOREVERNEXTSHOT('toggle aimed')
+assert(#hawkSwipes==2)
+for _,swipe in ipairs(hawkSwipes) do assert(swipe.swipePath=='circle') end
 assert(right.shown and not sniper.shown and left.icon.texture==20904)
 ForeverNextShotDB.roundIcons=false
 SlashCmdList.FOREVERNEXTSHOT('toggle arcane')
+for _,swipe in ipairs(hawkSwipes) do assert(swipe.swipePath=='Interface/Buttons/WHITE8X8') end
 assert(left.shown and not right.shown and f.width==64 and not sniper.shown)
 SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
 assert(not sniper.shown and left.timer.point=='CENTER')
@@ -945,7 +957,7 @@ do
  assert(not outlines[1].shown and not outlines[2].shown,'Sting did not clear last reminder')
  UnitGUID=function() return 'different-mob' end
  event('PLAYER_TARGET_CHANGED'); pending()
- assert(unknownTarget(),'opening reminders leaked to a new target')
+ assert(unknownTarget(),'new target missing reminders')
  InCombatLockdown,C_Secrets.ShouldAurasBeSecret,UnitGUID=lockdown,secrets,guid
  event('PLAYER_TARGET_CHANGED'); event('PLAYER_REGEN_ENABLED'); pending()
 end

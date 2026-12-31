@@ -1389,6 +1389,7 @@ end
 local hawkRow=portraitRow(leftTile)
 for _,slot in ipairs(hawkRow.slots) do
  local swipe=CreateFrame('Cooldown',nil,slot,'CooldownFrameTemplate')
+ swipes[#swipes+1]={swipe,slot,slot.icon}
  swipe:SetAllPoints(slot.icon)
  swipe:EnableMouse(false)
  swipe:SetHideCountdownNumbers(true)
@@ -1515,7 +1516,7 @@ local function targetReminders()
  if sting then stung,expires=aura('sting') end
  if showTimers then paintPortrait(debuffs.slots[2],'sting',sting and stung,expires) end
  work.lastReminderPaint=now()
- return mark and not marked and not work.auras.mark.unknown,sting and not stung and not work.auras.sting.unknown
+ return mark and not marked,sting and not stung
 end
 -- Both fallback paths share one throttled check, active only while needed.
 function work.watch()
