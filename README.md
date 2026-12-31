@@ -4,20 +4,22 @@ Forever Next Shot is a Hunter addon for **WoW Forever**. It puts shot cooldowns,
 
 | Beast Mastery | Marksmanship |
 | :---: | :---: |
-| ![Summon Hawk and Aimed Shot with two Hawk timers](docs/images/beast-mastery.png) | ![Arcane Shot and Aimed Shot with a Sniper Shot timer](docs/images/marksmanship.png) |
-| The two Hawks have **4 s** and **10 s** left. | Sniper Shot is ready in **8 s**. |
+| ![Summon Hawk on the left and Aimed Shot on the right, with two Hawk timers below](docs/images/beast-mastery.png) | ![Aimed Shot on the left and Arcane Shot on the right, with Sniper Shot’s cooldown below Aimed](docs/images/marksmanship.png) |
+| The two Hawks have **4 s** and **10 s** left. | Sniper Shot will be ready in **8 s**. |
 
-With **Arcane Shot with two Hawks** enabled, the Hawk icon switches to Arcane Shot when both Hawks are active and there’s time to fit in a shot before the first Hawk expires. After you fire Arcane Shot, the icon returns to Summon Hawk.
+## How the shots change
 
-## V2 playtest
+**Beast Mastery** keeps Aimed Shot on the right. With **Arcane Shot with two Hawks** enabled, the left icon switches from Summon Hawk to Arcane Shot when both Hawks are active and there’s time to fire before the first Hawk expires. After you fire Arcane Shot, Summon Hawk returns.
+
+Under **Abilities → Hawk grace period**, choose how much Arcane Shot may delay the next Hawk refresh. The options are **0 s**, **0.5 s**, and **1 s** (default).
+
+**Marksmanship** keeps Arcane Shot on the right. Sniper Shot takes the left tile while Aimed Shot is on cooldown and Sniper is ready. Aimed returns as soon as it’s ready or when both shots are cooling down. The smaller icon below the left tile shows the other shot only while it’s on cooldown. The global cooldown alone never changes priority. If Aimed is hidden, Sniper keeps the left tile.
+
+## Cooldowns and buff reminders
 
 Both profiles share one cooldown badge. When two cooldowns are ready, a gold diagonal separates the first (upper left) from the second (lower right). Priority is Bestial Wrath, Rapid Fire, upper trinket, then lower trinket. When one is ready, the next readable cooldown can count down in the spare half for its last three seconds. The ready half stays bright and the upcoming half is dim. Two ready cooldowns take priority over a warning. When nothing is ready, the warning uses the whole badge. Toggle the split and warning separately under **Cooldowns**.
 
 **Auras > Quiet Hawk during Cheetah** is on by default for both profiles. While Aspect of the Cheetah is active, only the missing Hawk reminder is muted. Missing Trueshot still appears in the upper left when the HUD is visible. When Cheetah ends, Hawk reminders resume. Turn this off to keep a prompt to switch back.
-
-In Marksmanship, Arcane Shot stays on the right. Sniper Shot takes the left tile while Aimed Shot is on cooldown and Sniper is ready. Aimed returns as soon as it is ready or when both shots are cooling down. The other shot?s timer appears below the left tile only while it?s on cooldown. The global cooldown alone never changes priority. If Aimed is hidden, Sniper keeps the left tile.
-
-In **Beast Mastery > Abilities**, use **Hawk grace period** to choose how much an Arcane Shot may delay the next Hawk refresh. Choose **0 s** for strict timing, **0.5 s** for a small allowance, or **1 s** for the original behavior. This only affects **Arcane Shot with two Hawks**.
 
 ## Installation
 
@@ -49,25 +51,15 @@ Changes save automatically. The preview pauses during combat so you can keep usi
 
 ### Editing a specialization
 
-**Editing profile** selects the settings you’re changing. **Active HUD** shows which profile you’re playing with. In the first screenshot, you’re editing Beast Mastery while Marksmanship stays active.
-
-**Beast Mastery** — Choose whether to show Summon Hawk and switch to Arcane Shot when two Hawks are active.
-
-![Beast Mastery abilities with Summon Hawk, Aimed Shot, and Arcane Shot with two Hawks enabled](docs/images/beast-mastery-settings.png)
-
-**Marksmanship** — Choose which shots to show and whether to display the Sniper Shot cooldown.
-
-![Marksmanship abilities with Arcane Shot, Aimed Shot, and the Sniper Shot cooldown enabled](docs/images/editing-profile.png)
+Use **Editing profile** to preview either specialization and choose its shots under **Abilities**. **Active HUD** shows which profile you’re playing with.
 
 By default, the addon checks whether you know Summon Hawk or Sniper Shot. If you know both or neither, it keeps the last active profile. To choose manually, turn off **General → Auto-detect specialization**, select the other profile, and click **Use … for gameplay**. Turn auto-detection back on to resume automatic switching.
 
 ## Reading the HUD
 
-Open `/fns` outside combat and switch **Editing profile** to compare the sample timers beneath the two large icons.
+The screenshots show the settings preview, which displays sample timers and missing-debuff reminders together. In both examples, the timers below the right tile show **1:23** for Hunter’s Mark and **9 s** for Serpent Sting.
 
-The timers below the right tile show **1:23** for Hunter’s Mark and **9 s** for Serpent Sting.
-
-The preview shows both reminders in one glow. Red on top means Hunter?s Mark is missing. Green below with poison droplets means Serpent Sting is missing. When only one is missing, its color fills the whole glow at a softer intensity. Square mode uses the same cues around the entire tracker.
+During combat, a red upper glow and green lower glow with droplets mean both debuffs are missing. When only one is missing, its color fills the whole glow at a softer intensity. Square mode uses the same cues around the entire tracker.
 
 | Indicator | Meaning |
 | --- | --- |
