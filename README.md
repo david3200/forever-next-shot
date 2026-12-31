@@ -15,7 +15,7 @@ Both profiles share one cooldown badge. When two cooldowns are ready, a gold dia
 
 **Auras > Quiet Hawk during Cheetah** is on by default for both profiles. While Aspect of the Cheetah is active, only the missing Hawk reminder is muted. Missing Trueshot still appears in the upper left when the HUD is visible. When Cheetah ends, Hawk reminders resume. Turn this off to keep a prompt to switch back.
 
-In Marksmanship, Arcane and Aimed stay in place with a larger 26-unit Sniper icon below. A global cooldown alone shows a swipe without countdown digits. Sniper only shows **Ready** when the addon can verify readiness and the shot is usable.
+In Marksmanship, Arcane Shot stays on the right. Sniper Shot takes the left tile while Aimed Shot is on cooldown and Sniper is ready. Aimed returns as soon as it is ready or when both shots are cooling down. The other shot?s timer appears below the left tile only while it?s on cooldown. The global cooldown alone never changes priority. If Aimed is hidden, Sniper keeps the left tile.
 
 In **Beast Mastery > Abilities**, use **Hawk grace period** to choose how much an Arcane Shot may delay the next Hawk refresh. Choose **0 s** for strict timing, **0.5 s** for a small allowance, or **1 s** for the original behavior. This only affects **Arcane Shot with two Hawks**.
 
@@ -65,7 +65,7 @@ By default, the addon checks whether you know Summon Hawk or Sniper Shot. If you
 
 Open `/fns` outside combat and switch **Editing profile** to compare the sample timers beneath the two large icons.
 
-In both previews above, the timers below Aimed Shot show **1:23** for Hunter’s Mark and **9 s** for Serpent Sting.
+The timers below the right tile show **1:23** for Hunter’s Mark and **9 s** for Serpent Sting.
 
 The preview shows both reminders in one glow. Red on top means Hunter?s Mark is missing. Green below with poison droplets means Serpent Sting is missing. When only one is missing, its color fills the whole glow at a softer intensity. Square mode uses the same cues around the entire tracker.
 

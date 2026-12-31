@@ -17,7 +17,7 @@ local function read(fn,...)
 end
 local function now() return GetTime() end
 local work={auras={},ranges={},unknown={},texts={}}
-work.version='FNS 2.0.0'
+work.version='FNS 2.1.0'
 function work.wake(at)
  if at and at<math.huge and at>now() and (not work.deadline or at<work.deadline) then work.deadline=at end
 end
@@ -580,7 +580,7 @@ end
 local mainRing=portraitRing(F)
 local function cooldownOverlay(parent,icon)
  local swipe=CreateFrame('Cooldown',nil,parent,'CooldownFrameTemplate')
- if not icon then swipes[#swipes+1]={swipe,parent} end
+ swipes[#swipes+1]={swipe,parent,icon}
  swipe:SetAllPoints(icon or parent)
  swipe:EnableMouse(false)
  swipe:SetDrawSwipe(true)
@@ -642,9 +642,9 @@ end
 function work.badgeGap(size)
  return math.ceil(4+6*math.max(1,size/48))
 end
-function work.timerGap(size,scale,diameter)
+function work.timerGap(size,scale)
  -- Center each portrait in the row and align its visible edge.
- return math.max(db.labels and 19 or 0,work.badgeGap(size))-(37-(diameter or 22))*scale/2
+ return math.max(db.labels and 19 or 0,work.badgeGap(size))-(37-22)*scale/2
 end
 local function cornerBadge(anchor)
  local frame=CreateFrame('Frame',nil,F)
@@ -760,10 +760,11 @@ function work.itemUse(slot)
  local lookup=C_Item and C_Item.GetItemSpell or GetItemSpell
  if not id or not lookup then return end
  local name,spell=lookup(id)
- return public(name) and name,public(spell) and spell
+ return public(name) and name,public(spell) and spell,id
 end
 local function trinketIcon(slot,preview)
- if not work.itemUse(slot) then return end
+ local useName,_,id=work.itemUse(slot)
+ if not useName then return end
  if not GetInventoryItemCooldown then return end
  local start,duration,active=GetInventoryItemCooldown('player',slot)
  if not public(active) or (active~=1 and active~=true) then return end
@@ -992,7 +993,7 @@ local function syncMini()
  db.icon.hide=db.minimap==false
  if db.icon.hide then icon:Hide(name) else icon:Show(name) end
 end
-local tiles={mm={'arcane','aimed'},bm={'hawk','aimed'}}
+local tiles={mm={'aimed','arcane'},bm={'hawk','aimed'}}
 -- Both profiles use the same pair of independently timed tiles.
 function work.addPool(slot)
  local pool=slot:CreateTexture(nil,'ARTWORK',nil,1)
@@ -1132,7 +1133,9 @@ local function layoutTiles(slots)
  fit(tex,F)
  fit(leftTile.icon,leftTile)
  fit(rightTile.icon,rightTile)
- for _,entry in ipairs(swipes) do fit(entry[1],entry[2]) end
+ for _,entry in ipairs(swipes) do
+  if not entry[3] then fit(entry[1],entry[2]) end
+ end
  for _,ring in ipairs({mainRing,leftTile.ring,rightTile.ring}) do
   ring:SetSize(size,size)
   ring:ClearAllPoints()
@@ -1229,11 +1232,19 @@ local function paintTile(tile,k,preview)
   if not hawkNext and enabled('arcane') and arcaneWindow(delay) then
    k,s='arcane',spells.arcane
   end
+ elseif not preview and tile.secondaryKey then
+  local sniper=cooldown('sniper')
+  tile.secondaryDelay=sniper
+  -- Only personal cooldowns change priority. Range and mana stay visible on the icon.
+  if delay>0 and delay<math.huge and not work.gcdOnly.aimed and (sniper==0 or work.gcdOnly.sniper) then
+   tile.secondaryKey,tile.secondaryDelay='aimed',delay
+   k,s,source,delay='sniper',spells.sniper,'sniper',sniper
+  end
  end
  work.paintShot(tile,s.id,delay,preview)
  tile.swipe(source,delay)
  work.countdown(tile.timer,not work.gcdOnly[source] and delay<math.huge and delay or 0,1)
- tile.name:SetText(db.labels and not preview and (k=='hawk' and 'Hawk' or k=='arcane' and 'Arcane' or 'Aimed') or '')
+ tile.name:SetText(db.labels and not preview and (k=='hawk' and 'Hawk' or k=='arcane' and 'Arcane' or k=='sniper' and 'Sniper' or 'Aimed') or '')
  tile:Show()
 end
 local function showTiles(preview)
@@ -1241,6 +1252,15 @@ local function showTiles(preview)
  local first,second=order[1],order[2]
  local left=enabled(first) and (preview or spells[first].known)
  local right=enabled(second) and (preview or spells[second].known)
+ leftTile.secondaryKey,leftTile.secondaryDelay=nil,nil
+ if first=='aimed' and enabled('sniper') and (preview or spells.sniper.known) then
+  if not left then
+   first,left='sniper',true
+  else
+   leftTile.secondaryKey='sniper'
+   if preview then leftTile.secondaryDelay=8 end
+  end
+ end
  layoutTiles(left and right and 2 or 1)
  mainRing:SetShown(db.roundIcons and not (left or right) or false)
  tex:SetTexture(nil)
@@ -1333,12 +1353,11 @@ local function portraitRow(parent,single)
   slot:SetSize(31,37)
   slot:SetPoint('CENTER',row,'CENTER',single and 0 or (i-1.5)*31,0)
   slot:EnableMouse(false)
-  local icon=work.smallIcon(slot,single and 26 or 22)
+  local icon=work.smallIcon(slot,22)
   local text=slot:CreateFontString(nil,'OVERLAY','GameFontHighlightSmall')
-  text:SetPoint('TOP',slot,'BOTTOM',0,single and 3 or 5)
+  text:SetPoint('TOP',slot,'BOTTOM',0,5)
   text:SetShadowOffset(1,-1)
   slot.icon,slot.text=icon,text
-  if single then work.addPool(slot) end
   row.slots[i]=slot
  end
  return row
@@ -1353,50 +1372,10 @@ for _,slot in ipairs(hawkRow.slots) do
  swipe:SetSwipeColor(0,0,0,.55)
  slot.swipe=swipe
 end
-local sniperRow=portraitRow(F,true)
-do
- local slot=sniperRow.slots[1]
- slot.paint=cooldownOverlay(slot,slot.icon)
-end
-local function paintSniper(preview)
- if work.profile()~='mm' or not enabled('sniper') or (not preview and not spells.sniper.known) then
-  sniperRow:Hide()
-  return false
- end
- local size=F:GetHeight()
- local scale=math.min(1,math.max(.65,size/60))
- local gap=work.timerGap(size,scale,26)
- local paired=leftTile:IsShown() and rightTile:IsShown()
- local offset=not paired and enabled('debuffTimers') and (leftTile:IsShown() or rightTile:IsShown()) and -32*scale or 0
- if sniperRow.scale~=scale or sniperRow.size~=size or sniperRow.offset~=offset or sniperRow.gap~=gap then
-  sniperRow:SetScale(scale)
-  sniperRow:ClearAllPoints()
-  sniperRow:SetPoint('TOP',F,'BOTTOMLEFT',(size/2+offset)/scale,-gap/scale)
-  sniperRow.scale,sniperRow.size,sniperRow.offset,sniperRow.gap=scale,size,offset,gap
- end
- local slot=sniperRow.slots[1]
- local id=spells.sniper.id
- local delay=preview and 0 or cooldown('sniper')
- local blocked=work.paintShot(slot,id,delay,preview)
- slot.paint('sniper',delay)
- if preview then
-  slot.text:SetTextColor(1,1,1)
-  slot.text:SetText('8')
- elseif delay>0 and delay<math.huge and not work.gcdOnly.sniper then
-  slot.text:SetTextColor(1,1,1)
-  work.countdown(slot.text,delay,1)
- elseif delay>0 or blocked then
-  slot.text:SetText('')
- else
-  slot.text:SetTextColor(.45,1,.45)
-  slot.text:SetText('Ready')
- end
- sniperRow:Show()
- return true
-end
+local secondaryRow=portraitRow(leftTile,true)
+secondaryRow.slots[1].paint=cooldownOverlay(secondaryRow.slots[1],secondaryRow.slots[1].icon)
 local debuffs=portraitRow(F)
-local function paintDebuff(slot,k,active,expires,estimated)
- if slot.native then slot.native:Hide() end
+local function paintPortrait(slot,k,active,expires)
  if not active then slot:Hide(); return end
  local remaining=math.ceil((expires or 0)-now())
  local value='?'
@@ -1405,34 +1384,37 @@ local function paintDebuff(slot,k,active,expires,estimated)
   else value=remaining..' s' end
  end
  work.setSpellIcon(slot,spells[k].id)
- -- Route restricted aura durations straight into a native countdown widget.
- local entry=work.auras[k]
- if estimated and entry and entry.instance and C_UnitAuras and C_UnitAuras.GetAuraDuration then
-  if not slot.native then
-   local cd=CreateFrame('Cooldown',nil,slot,'CooldownFrameTemplate')
-   cd:SetAllPoints(slot.icon)
-   cd:EnableMouse(false)
-   cd:SetDrawEdge(false)
-   cd:SetDrawSwipe(false)
-   cd:SetHideCountdownNumbers(false)
-   cd:Hide()
-   slot.native=cd
-  end
-  if slot.native.SetCooldownFromDurationObject then
-   local obj=C_UnitAuras.GetAuraDuration('target',entry.instance)
-   if obj then
-    slot.native:SetCooldownFromDurationObject(obj)
-    slot.native:Show()
-    value=''
-   end
-  end
- end
- if value~='' and remaining>0 and (not editing or InCombatLockdown()) then work.wake(expires-remaining+1) end
+ -- An instance ID can stay public while its duration is restricted.
+ -- Use the tracked expiry for both confirmed and estimated countdowns.
+ if remaining>0 and (not editing or InCombatLockdown()) then work.wake(expires-remaining+1) end
  slot.text:SetText(value)
  slot.text:SetScale(#value>=5 and .82 or 1)
  if remaining>0 and remaining<=3 then slot.text:SetTextColor(1,.67,.2)
  else slot.text:SetTextColor(1,1,1) end
  slot:Show()
+end
+function work.positionLeftRow(row)
+ local size=F:GetHeight()
+ local scale=math.min(1,math.max(.65,size/60))
+ local gap=work.timerGap(size,scale)
+ if row.scale~=scale or row.gap~=gap then
+  row:SetScale(scale)
+  row:ClearAllPoints()
+  row:SetPoint('TOP',leftTile,'BOTTOM',0,-gap/scale)
+  row.scale,row.gap=scale,gap
+ end
+end
+local function paintSecondary(preview)
+ local key,delay=leftTile.secondaryKey,leftTile.secondaryDelay
+ if not key or not delay or delay<=0 or delay==math.huge or (not preview and work.gcdOnly[key]) then
+  secondaryRow:Hide()
+  return
+ end
+ work.positionLeftRow(secondaryRow)
+ local slot=secondaryRow.slots[1]
+ paintPortrait(slot,key,true,now()+delay)
+ slot.paint(key,preview and 0 or delay)
+ secondaryRow:Show()
 end
 local function positionDebuffs()
  local singleMM=work.profile()=='mm' and leftTile:IsShown() and not rightTile:IsShown()
@@ -1447,8 +1429,8 @@ local function positionDebuffs()
  local scale=math.min(1,math.max(.65,size/60))
  local gap=work.timerGap(size,scale)
  local offset=0
- if work.profile()=='mm' and sniperRow:IsShown() then
-  offset=leftTile:IsShown() and rightTile:IsShown() and math.max(0,51*scale-(F:GetWidth()-size)) or 19*scale
+ if secondaryRow:IsShown() then
+  offset=math.max(0,47*scale+2-(F:GetWidth()-size))
  elseif work.profile()=='bm' and enabled('hawkCount') and leftTile:IsShown() then
   offset=math.max(0,62*scale+2-(F:GetWidth()-size))
  end
@@ -1502,12 +1484,12 @@ local function targetReminders()
  local showTimers=positionDebuffs()
  local mark=enabled('mark') and spells.mark.known
  local sting=enabled('sting') and spells.sting.known
- local marked,expires,estimated
- if mark then marked,expires,estimated=aura('mark') end
- if showTimers then paintDebuff(debuffs.slots[1],'mark',mark and marked,expires,estimated) end
+ local marked,expires
+ if mark then marked,expires=aura('mark') end
+ if showTimers then paintPortrait(debuffs.slots[1],'mark',mark and marked,expires) end
  local stung
- if sting then stung,expires,estimated=aura('sting') end
- if showTimers then paintDebuff(debuffs.slots[2],'sting',sting and stung,expires,estimated) end
+ if sting then stung,expires=aura('sting') end
+ if showTimers then paintPortrait(debuffs.slots[2],'sting',sting and stung,expires) end
  work.lastReminderPaint=now()
  return mark and not marked and not work.auras.mark.unknown,sting and not stung and not work.auras.sting.unknown
 end
@@ -1528,7 +1510,7 @@ function work.paintCast(k,record)
  work.watch()
  if k=='sting' then glow(lastRed,false) else glow(false,lastGreen) end
  if positionDebuffs() then
-  paintDebuff(debuffs.slots[k=='sting' and 2 or 1],k,true,expiry,true)
+  paintPortrait(debuffs.slots[k=='sting' and 2 or 1],k,true,expiry)
  end
 end
 local function paintHawks(preview)
@@ -1539,20 +1521,12 @@ local function paintHawks(preview)
  end
  local n=preview and 2 or activeHawks()
  if n==0 then hawkRow:Hide(); return end
- local size=F:GetHeight()
- local scale=math.min(1,math.max(.65,size/60))
- local gap=work.timerGap(size,scale)
- if hawkRow.scale~=scale or hawkRow.gap~=gap then
-  hawkRow:SetScale(scale)
-  hawkRow:ClearAllPoints()
-  hawkRow:SetPoint('TOP',leftTile,'BOTTOM',0,-gap/scale)
-  hawkRow.scale,hawkRow.gap=scale,gap
- end
+ work.positionLeftRow(hawkRow)
  local t=now()
  for i,slot in ipairs(hawkRow.slots) do
   local expires,length=hawkTimes[i],hawkTimes[i+2]
   if preview then expires=t+(i==1 and 4 or 10) end
-  paintDebuff(slot,'hawk',i<=n,expires,false)
+  paintPortrait(slot,'hawk',i<=n,expires)
   if i<=n and not preview and expires and expires>t and length and length>0 then
    if slot.expiry~=expires or slot.length~=length then
     slot.swipe:SetCooldown(expires-length,length)
@@ -1590,16 +1564,16 @@ function work.checkReminders(self,elapsed)
 end
 local function previewIcon()
  local pair=showTiles(true)
- paintSniper(true)
+ paintSecondary(true)
  if editing then
   previewBadges()
   if positionDebuffs() then
-   paintDebuff(debuffs.slots[1],'mark',enabled('mark'),now()+83,false)
-   paintDebuff(debuffs.slots[2],'sting',enabled('sting'),now()+9,false)
+   paintPortrait(debuffs.slots[1],'mark',enabled('mark'),now()+83)
+   paintPortrait(debuffs.slots[2],'sting',enabled('sting'),now()+9)
   end
  else
   debuffs:Hide()
-  trapBadge:Hide(); sniperRow:Hide(); badge:Hide(); buffBadge:Hide()
+  trapBadge:Hide(); secondaryRow:Hide(); badge:Hide(); buffBadge:Hide()
   glow(false,false)
  end
  if not pair then tex:SetTexture(read(C_Spell.GetSpellTexture,spells.arcane.id) or 134400) end
@@ -1628,7 +1602,7 @@ local function updateDisplay()
   return
  end
  local hasTiles=showTiles(false)
- local sniperVisible=paintSniper(false)
+ paintSecondary(false)
  local needsBuff=updateBuffBadge()
  local red,green=targetReminders()
  glow(red,green)
@@ -1637,7 +1611,7 @@ local function updateDisplay()
  local trapReady=updateTrapBadge()
  if hasTiles then return end
  local timerVisible=debuffs:IsShown() and (debuffs.slots[1]:IsShown() or debuffs.slots[2]:IsShown())
- if burstReady or trapReady or sniperVisible or needsBuff or red or green or timerVisible then
+ if burstReady or trapReady or needsBuff or red or green or timerVisible then
   border:SetAlpha(.25)
   F:Show()
  else F:Hide() end
@@ -2066,7 +2040,7 @@ local function createSettings()
  setting('Abilities',1,'arcane','Arcane Shot','Show the Arcane Shot tile.','mm')
  setting('Abilities',1,'hawk','Summon Hawk','Show the Summon Hawk tile.','bm')
  setting('Abilities',2,'aimed','Aimed Shot','Show the Aimed Shot tile.')
- setting('Abilities',3,'sniper','Sniper Shot cooldown','Show the timer below the left tile.','mm')
+ setting('Abilities',3,'sniper','Sniper Shot cooldown','Show Sniper when it is ready and Aimed is on cooldown. Keep the Aimed timer below.','mm')
  setting('Abilities',3,'arcane','Arcane Shot with two Hawks','Replace Summon Hawk while two Hawks are active.','bm')
  setting('Auras',1,'trueshot','Trueshot Aura','Show a reminder at the top left when missing.')
  setting('Auras',2,'aspect','Aspect of the Hawk','Show a reminder at the top left when missing.')
@@ -2193,7 +2167,7 @@ panel:SetScript('OnHide',function(self)
  finishPanelDrag(self)
  profileMenu:Hide()
  hawkRow:Hide()
- for _,frame in ipairs({badge,buffBadge,sniperRow,trapBadge}) do frame:SetAlpha(1); frame:Hide() end
+ for _,frame in ipairs({badge,buffBadge,secondaryRow,trapBadge}) do frame:SetAlpha(1); frame:Hide() end
  editing=false
  work.preview=nil
  stopDragging()
@@ -2287,7 +2261,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   elseif not F:IsShown() then display='HUD hidden'
   elseif not debuffs:IsShown() then display='row hidden'
   elseif slot:IsShown() then
-   display=slot.native and slot.native:IsShown() and 'native' or read(slot.text.GetText,slot.text) or 'blank'
+   display=read(slot.text.GetText,slot.text) or 'blank'
   end
   print(work.version..' combat',InCombatLockdown(),'last player cast',work.lastCast or 'none',
    'aura scan',work.canScan() and 'allowed' or 'restricted','target ID',currentGUID and 'known' or 'unknown',
@@ -2349,7 +2323,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   if work.profile()=='mm' then
    local delay,reason=shotDelay('sniper',false)
-   print('Sniper Shot (below left tile)',reason or (delay==0 and 'ready' or string.format('%.1fs',delay)))
+   print('Sniper Shot',reason or (delay==0 and 'ready' or string.format('%.1fs',delay)))
   end
   return
  elseif cmd=='move' then moveIcon(); return

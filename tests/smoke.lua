@@ -136,7 +136,7 @@ do
  function UnitGUID() return 'hidden-expiration' end
  mark.expirationTime='SECRET'
  event('PLAYER_TARGET_CHANGED'); pending()
- assert(timer.textValue=='2:00','foreign Mark without a readable or native timer')
+ assert(timer.textValue=='2:00','foreign Mark without a readable timer')
  UnitGUID=guid
  C_UnitAuras.GetAuraDataByIndex=function() end
  event('PLAYER_TARGET_CHANGED'); pending()
@@ -178,7 +178,7 @@ t=t+.11;tick.fn();assert(reads==6)
 target=false;event('PLAYER_TARGET_CHANGED');pending()
 assert(not f.shown and timers[#timers].canceled)
 
--- In BM, restricted aura times go directly into native duration widgets.
+-- A public instance ID does not grant access to a secret aura duration.
 target=true
 cd={isActive=false}
 C_SpellBook.IsSpellKnown=function(id) return id==20904 or id==14325 or id==25295 end
@@ -187,16 +187,19 @@ C_UnitAuras.GetAuraDataByIndex=function(unit,index)
   return {spellId=14325,sourceUnit='party1',auraInstanceID=19,expirationTime='SECRET'}
  end
 end
-C_UnitAuras.GetAuraDuration=function(unit,id)
- assert(unit=='target' and id==19)
- return 'mark duration'
-end
+C_UnitAuras.GetAuraDuration=function() error('restricted aura duration requested') end
 event('SPELLS_CHANGED')
 event('PLAYER_TARGET_CHANGED')
 pending()
 SlashCmdList.FOREVERNEXTSHOT('bm')
-assert(native=='mark duration')
-C_UnitAuras.GetAuraDuration=nil
+local function debuffText(index)
+ for _,row in ipairs(frames) do
+  if row.shown and row.slots and row.slots[index].shown and row.slots[index].displayID==({14325,25295})[index] then
+   return row.slots[index].text.textValue
+  end
+ end
+end
+assert(debuffText(1)=='2:00','restricted Mark estimate missing')
 local function diagnostic(index)
  local rows,original={},print
  print=function(...) rows[#rows+1]={...} end
@@ -268,17 +271,10 @@ do
  assert(diagnostic(3)[5]=='15.0s','hidden send lost original target')
 
  switchTarget('delta')
- local nativeIDs={}
- C_UnitAuras.GetAuraDuration=function(unit,id)
-  assert(unit=='target')
-  nativeIDs[id]=true
-  return 'duration'
- end
  local mark={spellId=14325,sourceUnit='party1',auraInstanceID=401,expirationTime=t+30}
  local sting={spellId=25295,sourceUnit='player',auraInstanceID=402,expirationTime=t+5}
  event('UNIT_AURA','target',{addedAuras={mark,sting}}); pending()
- assert(nativeIDs[401] and nativeIDs[402],'delta-only native timers skipped')
- C_UnitAuras.GetAuraDuration=nil
+ assert(debuffText(1)=='30 s' and debuffText(2)=='5 s','delta timers missing')
  local restricted=C_UnitAuras.GetAuraDataByIndex
  C_Secrets.ShouldAurasBeSecret=function() return false end
  C_UnitAuras.GetAuraDataByIndex=function() end
@@ -286,6 +282,7 @@ do
  t=t+1
  mark.expirationTime,sting.expirationTime='SECRET','SECRET'
  event('UNIT_AURA','target',{updatedAuraInstanceIDs={401,402}}); pending()
+ assert(debuffText(1)=='29 s' and debuffText(2)=='4 s','restricted countdown stalled')
  assert(diagnostic(2)[5]=='29.0s' and diagnostic(3)[5]=='4.0s','hidden update restarted timers')
 
  sting.expirationTime=t+.5
@@ -531,49 +528,79 @@ for _,frame in ipairs(frames) do
  if frame.timer and frame.point=='RIGHT' then right=frame end
  if frame.slots and #frame.slots==1 then sniper=frame end
 end
-assert(left.icon.texture==14287 and right.icon.texture==20904 and f.width==132)
-assert(sniper.shown and sniper.anchor=='BOTTOMLEFT')
+assert(left.icon.texture==20904 and right.icon.texture==14287 and f.width==132)
 local slot=sniper.slots[1]
-assert(slot.icon.saturationLoss==.5 and not slot.pool.shown)
-assert(slot.icon.texture==1310786 and slot.text.textValue=='15')
-t=t+1.1; timers[#timers].fn()
-assert(slot.text.textValue=='14')
+assert(sniper.shown and sniper.relative==left and sniper.anchor=='BOTTOM' and sniper.x==0)
+assert(slot.icon.texture==1310786 and slot.text.textValue=='15 s')
+t=t+1.1; timers[#timers].fn(); pending()
+assert(slot.text.textValue=='14 s')
 t=finish; event('SPELL_UPDATE_COOLDOWN'); pending()
-assert(slot.icon.saturationLoss==0)
-assert(slot.text.textValue=='Ready')
+assert(not sniper.shown,'secondary timer visible when both ready')
 do
  local saved=C_Spell.GetSpellCooldown
  C_Spell.GetSpellCooldown=function() return {isActive=true,isOnGCD=true,startTime=t,duration=1.5} end
  event('SPELL_UPDATE_COOLDOWN'); pending()
- assert(left.timer.textValue=='' and right.timer.textValue=='' and slot.text.textValue=='','GCD flashed shot numbers')
- assert(slot.icon.saturationLoss==.5,'Sniper lost GCD feedback')
+ assert(left.timer.textValue=='' and right.timer.textValue=='' and not sniper.shown,'GCD flashed shot numbers')
  C_Spell.GetSpellCooldown=noop
  event('SPELL_UPDATE_COOLDOWN'); pending()
- assert(slot.text.textValue=='','missing data advertised Sniper ready')
+ assert(not sniper.shown,'missing data advertised Sniper ready')
  C_Spell.GetSpellCooldown=saved
  event('UNIT_SPELLCAST_SUCCEEDED','player','sniper-cast',1310786)
  event('UNIT_SPELLCAST_SUCCEEDED','player','multi-cast',25294); pending()
- assert(slot.text.textValue=='15' and right.timer.textValue=='6','stale readiness erased fresh casts')
+ assert(sniper.shown and slot.text.textValue=='15 s' and left.timer.textValue=='6','stale readiness erased fresh casts')
  C_Spell.GetSpellCooldown=function() return {isActive='SECRET',startTime='SECRET',duration='SECRET'} end
  t=t+1.1
  event('SPELL_UPDATE_COOLDOWN'); pending()
- assert(slot.text.textValue=='14' and right.timer.textValue=='5','restricted cooldown erased cast estimates')
+ assert(sniper.shown and slot.text.textValue=='14 s' and left.timer.textValue=='5','restricted cooldown erased cast estimates')
  C_Spell.GetSpellCooldown=saved
  event('SPELL_UPDATE_COOLDOWN'); pending()
- assert(slot.text.textValue=='Ready' and right.timer.textValue=='','cooldown reset ignored')
+ assert(not sniper.shown and left.timer.textValue=='','cooldown reset ignored')
+end
+do
+ local saved=C_Spell.GetSpellCooldown
+ local start,gcd=t,0
+ C_Spell.GetSpellCooldown=function(id)
+  if id==20904 and t<start+6 then return {isActive=true,startTime=start,duration=6} end
+  if gcd>0 then return {isActive=true,isOnGCD=true,startTime=t,duration=gcd} end
+  return {isActive=false}
+ end
+ local function check(promoted)
+  event('SPELL_UPDATE_COOLDOWN'); pending()
+  assert(left.icon.texture==(promoted and 1310786 or 20904) and right.icon.texture==14287)
+  assert(sniper.shown==promoted and (not promoted or slot.icon.texture==20904))
+ end
+ check(true)
+ assert(slot.text.textValue=='6 s' and left.timer.textValue=='')
+ -- Sniper stays up through the final fraction of Aimed's cooldown, even on GCD.
+ t=start+5.95
+ gcd=1
+ check(true)
+ assert(left.timer.textValue=='' and slot.text.textValue=='1 s')
+ t=start+6
+ check(false)
+ assert(not sniper.shown and left.timer.textValue=='')
+ C_Spell.GetSpellCooldown=saved
+ check(false)
 end
 assert(not ForeverNextShotDB.profiles.mm.order and not ForeverNextShotDB.profiles.mm.auto)
+SlashCmdList.FOREVERNEXTSHOT('toggle aimed')
+assert(right.shown and not sniper.shown and left.icon.texture==1310786)
+C_Texture={GetAtlasInfo=noop}
+ForeverNextShotDB.roundIcons=true
+SlashCmdList.FOREVERNEXTSHOT('toggle aimed')
+assert(right.shown and not sniper.shown and left.icon.texture==20904)
+ForeverNextShotDB.roundIcons=false
 SlashCmdList.FOREVERNEXTSHOT('toggle arcane')
-assert(not left.shown and right.shown and f.width==64 and sniper.shown)
+assert(left.shown and not right.shown and f.width==64 and not sniper.shown)
 SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
-assert(not sniper.shown)
+assert(not sniper.shown and left.timer.point=='CENTER')
 SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
 SlashCmdList.FOREVERNEXTSHOT('bm')
 assert(not sniper.shown and left.icon.texture==1293526 and right.icon.texture==20904)
 do
  local row
  for _,frame in ipairs(frames) do
-  if frame.parent==left and frame.slots then row=frame end
+  if frame.parent==left and frame.slots and #frame.slots==2 then row=frame end
  end
  local first=t
  local mode='one'
@@ -630,18 +657,17 @@ C_SpellBook.IsSpellKnown=function(id) return id==14287 or id==1293526 end
 event('SPELLS_CHANGED'); pending()
 SlashCmdList.FOREVERNEXTSHOT('mm')
 SlashCmdList.FOREVERNEXTSHOT('toggle arcane')
-assert(not sniper.shown and left.shown and not right.shown)
+assert(not sniper.shown and not left.shown and right.shown)
 local panel=ForeverNextShotSettings
 panel.scripts.OnShow(panel)
 assert(left.shown and right.shown and sniper.shown)
-assert(slot.icon.saturationLoss==0 and not slot.pool.shown)
-assert(slot.icon.texture==1310786 and slot.text.textValue=='8')
+assert(slot.icon.texture==1310786 and slot.text.textValue=='8 s')
 SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
 assert(not sniper.shown)
 SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
 assert(sniper.shown)
 panel.scripts.OnHide(panel)
-assert(not sniper.shown and left.shown and not right.shown)
+assert(not sniper.shown and not left.shown and right.shown)
 local db=ForeverNextShotDB
 local function click(label)
  for _,button in ipairs(buttons) do
@@ -685,7 +711,7 @@ event('PLAYER_TALENT_UPDATE'); pending()
 assert(db.spec=='bm','both known should retain previous profile')
 hawk=false
 event('PLAYER_TALENT_UPDATE'); pending()
-assert(db.spec=='mm' and sniper.shown)
+assert(db.spec=='mm' and not sniper.shown and left.icon.texture==20904 and right.icon.texture==14287)
 snipe=false
 event('SPELLS_CHANGED'); pending()
 assert(db.spec=='mm','neither known should retain previous profile')
@@ -782,9 +808,8 @@ do
  assert(TotemFrame.shown,'Blizzard row not restored')
  TotemFrame=nil
 end
-C_Texture={GetAtlasInfo=noop}
 C_SpellBook.IsSpellKnown=function(id)
- return id==14287 or id==20904 or id==1293241 or id==14325 or id==25295
+ return id==14287 or id==20904 or id==1293241 or id==14325 or id==25295 or id==1310786
 end
 local blocked=20904
 C_Spell.IsSpellInRange=function(id) return id~=blocked end
@@ -793,16 +818,31 @@ db.roundIcons=true
 event('SPELLS_CHANGED'); pending()
 for _,spec in ipairs({'mm','bm'}) do
  SlashCmdList.FOREVERNEXTSHOT(spec)
- for _,id in ipairs({20904,left.icon.texture}) do
+ if spec=='mm' then
+  local oldSize,saved=db.size,C_Spell.GetSpellCooldown
+  C_Spell.GetSpellCooldown=function(id)
+   if id==1310786 then return {isActive=true,startTime=t,duration=15} end
+   return saved(id)
+  end
+  for _,size in ipairs({24,64,200}) do
+   db.size=size
+   event('SPELL_UPDATE_COOLDOWN'); pending()
+   assert(sniper.shown and sniper.relative==left and sniper.x==0 and sniper.y<0)
+   assert(slot.text.textValue=='15 s' and right.icon.texture==14287)
+  end
+  db.size,C_Spell.GetSpellCooldown=oldSize,saved
+  event('SPELL_UPDATE_COOLDOWN'); pending()
+ end
+ for _,id in ipairs({left.icon.texture,right.icon.texture}) do
   blocked=id
   event('SPELL_RANGE_CHECK_UPDATE'); pending()
-  assert(left.icon.gray==(blocked~=20904) and right.icon.gray==(blocked==20904))
+  assert(left.icon.gray==(blocked==left.icon.texture) and right.icon.gray==(blocked==right.icon.texture))
   assert(not left.pool.shown and not right.pool.shown)
   local usable=C_Spell.IsSpellUsable
   C_Spell.IsSpellUsable=function() return false,true end
   event('SPELL_UPDATE_USABLE'); pending()
   assert(left.icon.gray and right.icon.gray)
-  assert(left.pool.shown==(blocked==20904) and right.pool.shown==(blocked~=20904))
+  assert(left.pool.shown==(blocked~=left.icon.texture) and right.pool.shown==(blocked~=right.icon.texture))
   C_Spell.IsSpellUsable=function() return false,false end
   event('SPELL_UPDATE_USABLE'); pending()
   assert(not left.pool.shown and not right.pool.shown)
@@ -1039,6 +1079,8 @@ do
  local inventory,texture=GetInventoryItemID,GetInventoryItemTexture
  local start=t
  function GetInventoryItemID(_,slot) return slot end
+ local checkedItem
+ C_Item={IsUsableItem=function(id) checkedItem=id; return id==13 or id==14 end}
  function GetInventoryItemTexture(_,slot) return 500+slot end
  function GetItemSpell(item) return 'Use',9000+item end
  function GetInventoryItemCooldown() return 0,0,1 end
@@ -1050,6 +1092,8 @@ do
  local retry=timers[#timers]
  event('UNIT_SPELLCAST_SUCCEEDED','player','bw',19574)
  assert(splitShows(3045,514),'Wrath or used trinket stayed lit')
+ assert(checkedItem==14,'usability check needs the equipped item ID')
+ C_Item=nil
  event('UNIT_SPELLCAST_SUCCEEDED','player','rf',3045)
  assert(burst.shown and not burst.split and burst.badgeTexture==514,'Rapid stayed lit before HUD refresh')
  pending()
