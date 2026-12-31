@@ -17,6 +17,7 @@ local function read(fn,...)
 end
 local function now() return GetTime() end
 local work={auras={},ranges={},unknown={},texts={}}
+work.version='FNS 2.0.0'
 function work.wake(at)
  if at and at<math.huge and at>now() and (not work.deadline or at<work.deadline) then work.deadline=at end
 end
@@ -73,7 +74,8 @@ local registry={
  rapid={3045}, wrath={19574},
  trueshot={1299346,1299348,19506,20905,20906},
  aspect={13165,14318,14319,14320,14321,14322,25296},
- otherAspect={13163,5118,13159,20043,20190,13161},
+ cheetah={5118},
+ otherAspect={13163,13159,20043,20190,13161},
  freezing={1499,14310,14311}, frost={13809},
  explosive={13813,14316,14317}, immolation={13795,14302,14303,14304,14305},
 }
@@ -97,10 +99,20 @@ local buffTextures={}
 -- the client no longer permits a full player scan.
 work.buffIDs={}
 function work.rememberBuff(key,a)
- if key~='trueshot' and key~='aspect' then return end
+ if key=='otherAspect' then
+  work.cheetah,work.buffIDs.cheetah=false,nil
+  missingAspect=true
+  return
+ end
+ if key~='trueshot' and key~='aspect' and key~='cheetah' then return end
  local id=a.auraInstanceID
  work.buffIDs[key]=public(id) and id or nil
- if key=='trueshot' then missingTrueshot=false else missingAspect=false end
+ if key=='trueshot' then missingTrueshot=false
+ elseif key=='cheetah' then
+  work.cheetah,missingAspect,work.buffIDs.aspect=true,true,nil
+ else
+  work.cheetah,missingAspect,work.buffIDs.cheetah=false,false,nil
+ end
 end
 function work.playerBuffChange(info)
  buffsScanned=false
@@ -110,6 +122,7 @@ function work.playerBuffChange(info)
   for _,id in ipairs(removed) do
    if public(id) then
     if id==work.buffIDs.trueshot then missingTrueshot=true; work.buffIDs.trueshot=nil end
+    if id==work.buffIDs.cheetah then work.cheetah,work.buffIDs.cheetah=false,nil end
     if id==work.buffIDs.aspect then missingAspect=true; work.buffIDs.aspect=nil end
    end
   end
@@ -141,11 +154,12 @@ local function scanBuffs()
   end
   missingTrueshot=trueshotID and not present('trueshot')
   missingAspect=aspectID and not present('aspect')
+  work.cheetah=missingAspect and present('cheetah') or false
   scanStatus='player aura lookup'
   return
  end
  if not C_UnitAuras.GetAuraDataByIndex then return end
- local trueshot,aspect,complete=false,false,true
+ local trueshot,aspect,cheetah,complete=false,false,false,true
  for i=1,255 do
   local a=C_UnitAuras.GetAuraDataByIndex('player',i,'HELPFUL')
   if not public(a) then
@@ -154,6 +168,8 @@ local function scanBuffs()
    -- An empty list in combat can mean the client withheld aura data.
    if complete and (i>1 or not InCombatLockdown()) then
     missingTrueshot,missingAspect=not trueshot,not aspect
+    work.cheetah=cheetah
+    if not cheetah then work.buffIDs.cheetah=nil end
     scanStatus='readable scan'
    end
    break
@@ -164,6 +180,7 @@ local function scanBuffs()
    work.rememberBuff(key,a)
    if key=='trueshot' then trueshot=true
    elseif key=='aspect' then aspect=true
+   elseif key=='cheetah' then cheetah=true
    elseif not id and not name then complete=false end
   end
   if trueshot and aspect then break end
@@ -177,8 +194,11 @@ local function scanBuffs()
 end
 local function buffCast(key)
  if key=='trueshot' then missingTrueshot=false
- elseif key=='aspect' then missingAspect=false
- elseif key=='otherAspect' then missingAspect=true
+ elseif key=='cheetah' then
+  work.cheetah,missingAspect,work.buffIDs.aspect=true,true,nil
+ elseif key=='aspect' or key=='otherAspect' then
+  work.cheetah,work.buffIDs.cheetah=false,nil
+  missingAspect=key~='aspect'
  else return end
  buffsScanned=false
 end
@@ -551,7 +571,9 @@ end
 shapeTexture(F,tex)
 local function portraitRing(parent)
  local ring=parent:CreateTexture(nil,'OVERLAY')
- ring:SetAtlas('UI-HUD-UnitFrame-TotemFrame')
+ ring:SetTexture('Interface/AddOns/ForeverNextShot/ShotRim')
+ if ring.SetSnapToPixelGrid then ring:SetSnapToPixelGrid(false) end
+ if ring.SetTexelSnappingBias then ring:SetTexelSnappingBias(0) end
  ring:Hide()
  return ring
 end
@@ -620,9 +642,9 @@ end
 function work.badgeGap(size)
  return math.ceil(4+6*math.max(1,size/48))
 end
-function work.timerGap(size,scale)
- -- The 22-unit icon is centered in a 37-unit row. Align its visible edge.
- return math.max(db.labels and 19 or 0,work.badgeGap(size))-(37-22)*scale/2
+function work.timerGap(size,scale,diameter)
+ -- Center each portrait in the row and align its visible edge.
+ return math.max(db.labels and 19 or 0,work.badgeGap(size))-(37-(diameter or 22))*scale/2
 end
 local function cornerBadge(anchor)
  local frame=CreateFrame('Frame',nil,F)
@@ -661,6 +683,7 @@ for i=1,2 do
 end
 work.soonText=badge:CreateFontString(nil,'OVERLAY','GameFontNormal')
 work.soonText:SetPoint('CENTER')
+work.soonText:Hide()
 work.soonText:SetShadowOffset(1,-1)
 local buffBadge,buffIcon=cornerBadge('TOPLEFT')
 local function updateBuffBadge()
@@ -668,7 +691,8 @@ local function updateBuffBadge()
  if trueshotID or aspectID then
 
   if trueshotID and enabled('trueshot') and missingTrueshot then id=trueshotID
-  elseif aspectID and enabled('aspect') and missingAspect then id=aspectID end
+  elseif aspectID and enabled('aspect') and missingAspect
+    and not (work.cheetah and enabled('quietCheetah')) then id=aspectID end
  end
  local icon=id and (buffTextures[id] or read(C_Spell.GetSpellTexture,id))
  if not icon then buffBadge:Hide(); return end
@@ -683,6 +707,9 @@ end
 local function spellStatus(cd)
  if not cd then return false,'cooldown unavailable' end
  if public(cd.isEnabled) and (cd.isEnabled==false or cd.isEnabled==0) then return false,'inactive' end
+ -- A GCD flag can accompany a real personal cooldown on the same frame.
+ if public(cd.duration) and type(cd.duration)=='number' and cd.duration>1.6
+    and work.finish(cd.startTime,cd.duration) then return false,'on cooldown' end
  if public(cd.isOnGCD) and cd.isOnGCD==true then return true,'global cooldown' end
  if (not public(cd.isOnGCD) or cd.isOnGCD==nil) and matchesGCD(cd.startTime,cd.duration) then
   return true,'global cooldown'
@@ -710,17 +737,33 @@ local function readySpell(id)
  end
  return false
 end
+-- A successful use can arrive ahead of the first personal cooldown snapshot.
+work.burstPending={}
+function work.pendingUse(key)
+ local deadline=work.burstPending[key]
+ if not deadline then return false end
+ if deadline<=now() then work.burstPending[key]=nil; return false end
+ work.wake(deadline)
+ return true
+end
 local function burstIcon(key)
  local id=burstIDs[key]
  if not id or not enabled(key) then return end
  local ready,finish=readySpell(id)
+ if ready and work.pendingUse(key) then return end
  if not ready and not finish then return end
  if ready and read(C_Spell.IsSpellUsable,id)==false then return end
  return read(C_Spell.GetSpellTexture,id),finish
 end
-local function trinketIcon(slot,preview)
+function work.itemUse(slot)
  local id=read(GetInventoryItemID,'player',slot)
- if not id or not read(C_Item and C_Item.GetItemSpell or GetItemSpell,id) then return end
+ local lookup=C_Item and C_Item.GetItemSpell or GetItemSpell
+ if not id or not lookup then return end
+ local name,spell=lookup(id)
+ return public(name) and name,public(spell) and spell
+end
+local function trinketIcon(slot,preview)
+ if not work.itemUse(slot) then return end
  if not GetInventoryItemCooldown then return end
  local start,duration,active=GetInventoryItemCooldown('player',slot)
  if not public(active) or (active~=1 and active~=true) then return end
@@ -732,15 +775,18 @@ local function trinketIcon(slot,preview)
   end
   return
  end
+ if work.pendingUse(slot) then return end
  local usable=C_Item and C_Item.IsUsableItem or IsUsableItem
  if usable and read(usable,id)~=true then return end
  return read(GetInventoryItemTexture,'player',slot)
 end
-function work.offerBurst(icon,finish)
+function work.offerBurst(priority,icon,finish)
  if not icon then return end
  if finish then
-  if not work.soonAt or finish<work.soonAt then work.soonAt,work.soonIcon=finish,icon end
- elseif not work.primary then work.primary=icon
+  if not work.soonAt or finish<work.soonAt then
+   work.soonAt,work.soonIcon,work.soonPriority=finish,icon,priority
+  end
+ elseif not work.primary then work.primary,work.primaryPriority=icon,priority
  else work.secondary=icon end
 end
 function work.paintBurst(primary,secondary,soon)
@@ -769,6 +815,11 @@ function work.paintBurst(primary,secondary,soon)
   for i,half in ipairs(badge.halves) do
    local icon=i==1 and primary or secondary
    if half.icon~=icon then half.art:SetTexture(icon); half.icon=icon end
+   local brightness=soon==i and .42 or 1
+   if half.brightness~=brightness then
+    half.art:SetVertexColor(brightness,brightness,brightness)
+    half.brightness=brightness
+   end
   end
  else
   if badge.burstTexture~=primary then badgeIcon:SetTexture(primary); badge.burstTexture=primary end
@@ -782,121 +833,123 @@ function work.paintBurst(primary,secondary,soon)
 end
 local function updateBadge()
  work.primary,work.secondary,work.soonAt,work.soonIcon=nil,nil,nil,nil
- work.offerBurst(burstIcon('wrath'))
+ work.offerBurst(1,burstIcon('wrath'))
  local pair=enabled('doubleBurst')
- if pair or not work.primary then work.offerBurst(burstIcon('rapid')) end
+ if pair or not work.primary then work.offerBurst(2,burstIcon('rapid')) end
  if enabled('trinkets') then
   for slot=13,14 do
    if work.secondary or (work.primary and not pair) then break end
-   work.offerBurst(trinketIcon(slot,true))
+   work.offerBurst(slot,trinketIcon(slot,true))
   end
  end
  local soon=false
- if not work.primary and work.soonAt and enabled('burstWarning') then
+ if work.soonAt and enabled('burstWarning') and (not work.primary or (pair and not work.secondary)) then
   local remaining=work.soonAt-now()
   if remaining>3 then work.wake(work.soonAt-3)
   elseif remaining>0 then
-   soon=true
-   work.primary=work.soonIcon
+   -- Place the dim countdown where that ability will be when ready.
+   if not work.primary then
+    soon=true
+    work.primary=work.soonIcon
+   elseif work.soonPriority<work.primaryPriority then
+    soon=1
+    work.primary,work.secondary=work.soonIcon,work.primary
+   else
+    soon=2
+    work.secondary=work.soonIcon
+   end
+   local size=badge:GetHeight()
+   local offset=soon==1 and -.16 or soon==2 and .16 or 0
+   work.soonText:ClearAllPoints()
+   work.soonText:SetPoint('CENTER',badge,'CENTER',size*offset,-size*offset)
+   work.soonText:SetScale(math.min(1,size/(offset==0 and 17 or 26)))
    work.countdown(work.soonText,remaining,1)
   end
  end
- work.soonText:SetShown(soon)
+ work.soonText:SetShown(not not soon)
  work.paintBurst(work.primary,work.secondary,soon)
  return work.primary~=nil
 end
--- Two halves meet behind the opaque icon. Fade outward without animation.
-local glowLayers={}
-local function glowPair(circle)
+-- One halo footprint. The top atlas row contains full glows; the bottom
+-- contains feathered upper halves, flipped vertically for Sting.
+local function glowLayers()
  local layers={}
- for i=1,6 do
-  local pair={}
-  for side=1,2 do
-   local t=F:CreateTexture(nil,'BACKGROUND',nil,-i)
-   t:Hide()
-   pair[side]=t
-  end
-  if circle then
-   local mask=F:CreateMaskTexture()
-   mask:SetAtlas('CircleMask')
-   pair[1]:AddMaskTexture(mask)
-   pair[2]:AddMaskTexture(mask)
-   pair.mask=mask
-  end
-  layers[i]=pair
+ for i=1,2 do
+  local texture=F:CreateTexture(nil,'BACKGROUND',nil,-i)
+  texture:SetTexture('Interface/AddOns/ForeverNextShot/GlowDisc')
+  if texture.SetSnapToPixelGrid then texture:SetSnapToPixelGrid(false) end
+  if texture.SetTexelSnappingBias then texture:SetTexelSnappingBias(0) end
+  texture:Hide()
+  layers[i]=texture
  end
  return layers
 end
-glowLayers[1]=glowPair(false)
-local glowAlpha={.88,.54,.32,.18,.09,.04}
-local poison={{.76,.96,.02,.94},{.49,.78,.01,.78},{.27,.56,.02,.63},
- {.16,.39,.02,.48},{.10,.29,.02,.31},{.07,.21,.01,.16}}
--- Keep the bubbles on the Sting half even when both debuffs are missing.
-local bubbles={{-.34,.105},{-.22,.06},{.27,.07},{.39,.10}}
-for _,spot in ipairs(bubbles) do
- local t=F:CreateTexture(nil,'BACKGROUND',nil,1)
- t:SetTexture('Interface/AddOns/ForeverNextShot/StingBubble')
- t:Hide()
- spot.texture=t
+-- Two uneven drops per shot, with the larger drops toward the outside.
+-- Offsets and diameters are relative to a 64-unit shot.
+local drops={{-11,6.5},{6,4},{-5,4.5},{14,6}}
+for _,drop in ipairs(drops) do
+ local texture=F:CreateTexture(nil,'BACKGROUND',nil,1)
+ texture:SetTexture('Interface/AddOns/ForeverNextShot/StingBubble')
+ texture:Hide()
+ drop.texture=texture
 end
--- Reminders belong to the target. Only the shot icons reflect range.
+local outlines={glowLayers()}
 local lastRed,lastGreen,lastWidth
 local function glow(red,green)
- local width=F:GetHeight()
- local dual=F:GetWidth()>width
- if red==lastRed and green==lastGreen and width==lastWidth
-    and work.glowRound==db.roundIcons and work.glowWidth==F:GetWidth() then return end
- work.glowRound,work.glowWidth=db.roundIcons,F:GetWidth()
- lastRed,lastGreen,lastWidth=red,green,width
- local round=db.roundIcons
- local radius=width/2
- for _,spot in ipairs(bubbles) do
-  local t=spot.texture
-  if green then
-   local size=math.max(3,width*spot[2])
-   t:SetSize(size,size)
-   t:ClearAllPoints()
-   local x,y=F:GetWidth()*spot[1],-2-math.max(1,width/48)*2.6
-   if round then
-    local center=dual and (F:GetWidth()-width)/2 or 0
-    local dx=x-(x<0 and -center or center)
-    y=y+radius-math.sqrt(math.max(0,radius*radius-dx*dx))
-   end
-   t:SetPoint('CENTER',F,'BOTTOM',x,y)
-   t:Show()
-  else t:Hide() end
+ local size,width=F:GetHeight(),F:GetWidth()
+ local round=db.roundIcons==true
+ if red==lastRed and green==lastGreen and size==lastWidth
+    and work.glowRound==round and work.glowWidth==width and work.glowLabels==db.labels then return end
+ work.glowLabels=db.labels
+ lastRed,lastGreen,lastWidth=red,green,size
+ work.glowRound,work.glowWidth=round,width
+ if round and not outlines[2] then
+  outlines[2],outlines[3]=glowLayers(),glowLayers()
  end
- if round and not glowLayers[2] then
-  glowLayers[2]=glowPair(true)
-  glowLayers[3]=glowPair(true)
- end
- for index,layers in ipairs(glowLayers) do
-  local active=(not round and index==1) or (round and (index==2 or (index==3 and dual)))
-  local left=index==3 and F:GetWidth()-width or 0
-  local right=round and left+width or F:GetWidth()
-  for i,pair in ipairs(layers) do
-   local pad=2+math.max(1,width/48)*i
-   local x1,x2=left-pad,right+pad
-   if active and pair.mask then
-    pair.mask:ClearAllPoints()
-    pair.mask:SetPoint('TOPLEFT',F,'TOPLEFT',left-pad,pad)
-    pair.mask:SetSize(width+2*pad,width+2*pad)
-   end
-   for side,t in ipairs(pair) do
-    if active and (red or green) then
-     t:ClearAllPoints()
-     t:SetPoint('TOPLEFT',F,side==1 and 'TOPLEFT' or 'LEFT',x1,side==1 and pad or 0)
-     t:SetPoint('BOTTOMRIGHT',F,side==1 and 'LEFT' or 'BOTTOMLEFT',x2,side==1 and 0 or -pad)
-     if red and (side==1 or not green) then
-      t:SetColorTexture(1,.08,.06,glowAlpha[i])
-     else
-      local p=poison[i]
-      t:SetColorTexture(p[1],p[2],p[3],p[4])
-     end
-     t:Show()
-    else t:Hide() end
-   end
+ local unit=math.max(.85,size/64)
+ local inset=round and 0 or 2
+ local span=round and size or width
+ local both=red and green
+ local pad=inset+9.5*unit
+ local u1=round and 0 or (width>size and .5 or .25)
+ local u2=round and .25 or (width>size and 1 or .5)
+ for index,layers in ipairs(outlines) do
+  local active=round and (index==2 or (index==3 and width>size)) or (not round and index==1)
+  local x=index==3 and width-size or 0
+  for i,texture in ipairs(layers) do
+   if active and ((i==1 and red) or (i==2 and green)) then
+    local top,bottom=0,.5
+    if both then
+     if i==1 then top,bottom=.5,1 else top,bottom=1,.5 end
+    end
+    texture:SetTexCoord(u1,u2,top,bottom)
+    local intensity=both and 1 or .82
+    if i==1 then texture:SetVertexColor(1,.04,.12,intensity)
+    else texture:SetVertexColor(.55,.94,.025,intensity) end
+    texture:ClearAllPoints()
+    texture:SetPoint('CENTER',F,'LEFT',x+span/2,0)
+    texture:SetSize(span+2*pad,size+2*pad)
+    texture:Show()
+   else texture:Hide() end
   end
+ end
+ for i,drop in ipairs(drops) do
+  local bead=drop.texture
+  local right=i>2
+  if green and (not right or width>size) and (size>=32 or i==1 or i==4) then
+   local center=right and width-size/2 or size/2
+   local dx=drop[1]*size/64
+   if db.labels then dx=(dx<0 and -1 or 1)*size*.39 end
+   local radius=size/2+inset+4.5*unit
+   local dy=round and math.sqrt(radius*radius-dx*dx) or radius
+   local diameter=math.max(3.5,drop[2]*size/64)
+   -- Leave room for the timer portraits directly beneath the shots.
+   local bottom=math.min(dy+.5*unit,size/2+work.badgeGap(size)-diameter/2-1)
+   bead:ClearAllPoints()
+   bead:SetPoint('CENTER',F,'LEFT',center+dx,-bottom)
+   bead:SetSize(diameter,diameter)
+   bead:Show()
+  else bead:Hide() end
  end
 end
 local dragging,positioning,editing=false,false,false
@@ -1065,7 +1118,9 @@ local function layoutTiles(slots)
  applyShape(round)
  layoutRound,layoutSpec=round,work.profile()
  layoutSize,layoutSlots=size,slots
- F:SetSize(slots==2 and size*2+4 or size,size)
+ -- Leave space between the bright cores; only the soft falloffs overlap.
+ local gap=round and math.ceil(10*math.max(.85,size/64)) or 4
+ F:SetSize(slots==2 and size*2+gap or size,size)
  leftTile:SetSize(size,size)
  rightTile:SetSize(size,size)
  local inset=round and size*.075 or 0
@@ -1079,9 +1134,9 @@ local function layoutTiles(slots)
  fit(rightTile.icon,rightTile)
  for _,entry in ipairs(swipes) do fit(entry[1],entry[2]) end
  for _,ring in ipairs({mainRing,leftTile.ring,rightTile.ring}) do
-  ring:SetSize(size*1.16,size*1.16)
+  ring:SetSize(size,size)
   ring:ClearAllPoints()
-  ring:SetPoint('CENTER',size*.039,-size*.058)
+  ring:SetPoint('CENTER',ring:GetParent(),'CENTER',0,0)
   ring:SetShown(round and ring~=mainRing)
  end
  local scale=math.max(.7,math.min(1.6,size/58))
@@ -1278,9 +1333,9 @@ local function portraitRow(parent,single)
   slot:SetSize(31,37)
   slot:SetPoint('CENTER',row,'CENTER',single and 0 or (i-1.5)*31,0)
   slot:EnableMouse(false)
-  local icon=work.smallIcon(slot,22)
+  local icon=work.smallIcon(slot,single and 26 or 22)
   local text=slot:CreateFontString(nil,'OVERLAY','GameFontHighlightSmall')
-  text:SetPoint('TOP',slot,'BOTTOM',0,5)
+  text:SetPoint('TOP',slot,'BOTTOM',0,single and 3 or 5)
   text:SetShadowOffset(1,-1)
   slot.icon,slot.text=icon,text
   if single then work.addPool(slot) end
@@ -1310,7 +1365,7 @@ local function paintSniper(preview)
  end
  local size=F:GetHeight()
  local scale=math.min(1,math.max(.65,size/60))
- local gap=work.timerGap(size,scale)
+ local gap=work.timerGap(size,scale,26)
  local paired=leftTile:IsShown() and rightTile:IsShown()
  local offset=not paired and enabled('debuffTimers') and (leftTile:IsShown() or rightTile:IsShown()) and -32*scale or 0
  if sniperRow.scale~=scale or sniperRow.size~=size or sniperRow.offset~=offset or sniperRow.gap~=gap then
@@ -1393,9 +1448,9 @@ local function positionDebuffs()
  local gap=work.timerGap(size,scale)
  local offset=0
  if work.profile()=='mm' and sniperRow:IsShown() then
-  offset=leftTile:IsShown() and rightTile:IsShown() and math.max(0,51*scale-size-4) or 19*scale
+  offset=leftTile:IsShown() and rightTile:IsShown() and math.max(0,51*scale-(F:GetWidth()-size)) or 19*scale
  elseif work.profile()=='bm' and enabled('hawkCount') and leftTile:IsShown() then
-  offset=math.max(0,62*scale+2-size-4)
+  offset=math.max(0,62*scale+2-(F:GetWidth()-size))
  end
  if debuffs.size~=size or debuffs.scaleFactor~=scale or debuffs.gap~=gap or debuffs.offset~=offset then
   debuffs:SetScale(scale)
@@ -1615,6 +1670,42 @@ function work.queue()
  work.queued=true
  C_Timer.After(0,work.flush)
 end
+-- Shared trinket lockouts and spells can settle on different frames. Keep
+-- one short retry sequence for the whole burst, even across a macro.
+function work.recheckBurst()
+ work.burstRetry=nil
+ if not db then return end
+ if F:IsShown() and (InCombatLockdown() or not (editing or positioning)) then updateBadge() end
+ work.queue()
+ if now()<work.burstRetryUntil then
+  work.burstRetry=C_Timer.NewTimer(math.min(.5,work.burstRetryUntil-now()+.01),work.recheckBurst)
+ end
+end
+function work.retryBurst()
+ work.burstRetryUntil=now()+1.8
+ if not work.burstRetry then work.burstRetry=C_Timer.NewTimer(.2,work.recheckBurst) end
+end
+function work.usedBurst(key,id)
+ local used=false
+ if key=='wrath' or key=='rapid' then
+  work.burstPending[key]=now()+1.7
+  used=true
+ end
+ -- An item can fire first in a macro while both badge halves show spells.
+ if not key and enabled('trinkets') then
+  for slot=13,14 do
+   local _,spell=work.itemUse(slot)
+   if spell==id then
+    work.burstPending[slot]=now()+1.7
+    used=true
+   end
+  end
+ end
+ if used then
+  if F:IsShown() and (InCombatLockdown() or not (editing or positioning)) then updateBadge() end
+  work.retryBurst()
+ end
+end
 work.sent={}
 F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
  -- Both cast events are registered for the player only. SENT includes a
@@ -1665,9 +1756,15 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   end
   syncMini()
  elseif not db then return
+ elseif event=='PLAYER_EQUIPMENT_CHANGED' then
+  if unit==13 or unit==14 then
+   work.burstPending[unit]=nil
+  end
+ elseif event=='BAG_UPDATE_COOLDOWN' and enabled('trinkets') and badge:IsShown() then
+  work.retryBurst()
  elseif event=='SPELLS_CHANGED' or event=='PLAYER_TALENT_UPDATE' or event=='PLAYER_ENTERING_WORLD' then
   pendingResolve=true
- elseif event=='PLAYER_DEAD' then clearHawks()
+ elseif event=='PLAYER_DEAD' then work.cheetah,work.buffIDs.cheetah=false,nil; clearHawks()
  elseif event=='PLAYER_TOTEM_UPDATE' then
   nextScan=0
  elseif event=='SPELL_RANGE_CHECK_UPDATE' then
@@ -1697,12 +1794,14 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   if not public(id) or not id or id==0 then id=sent and sent.id or nil end
   if not id then
    work.lastCast='unidentified'
+   if badge:IsShown() then work.retryBurst() end
    work.logChange('unidentified cast')
    wipe(work.auras)
    work.queue()
    return
   end
   local key=byID[id] or localized[read(C_Spell.GetSpellName,id)]
+  work.usedBurst(key,id)
   work.lastCast=key or 'other'
   buffCast(key)
   local k=key=='multi' and 'aimed' or key
@@ -1934,7 +2033,7 @@ local function createSettings()
  end
  local function option(page,index,title,hint,get,set,profile)
   local c=CreateFrame('CheckButton',nil,pages[page],'UICheckButtonTemplate')
-  c:SetPoint('TOPLEFT',14,-52-(index-1)*(page=='Cooldowns' and 54 or 62))
+  c:SetPoint('TOPLEFT',14,-52-(index-1)*((page=='Cooldowns' or page=='Auras') and 54 or 62))
   c:SetSize(32,32)
   c:SetHitRectInsets(0,-452,0,-18)
   text(c,36,9,title)
@@ -1974,12 +2073,13 @@ local function createSettings()
  setting('Auras',3,'mark',"Hunter's Mark",'A red glow means your target needs a mark.')
  setting('Auras',4,'sting','Serpent Sting','A green glow means your target needs a sting.')
  setting('Auras',5,'debuffTimers','Show Mark and Sting timers','Show remaining time below the shot icons.')
+ setting('Auras',6,'quietCheetah','Quiet Hawk during Cheetah','Hide only the Hawk reminder while Aspect of the Cheetah is active.')
  setting('Cooldowns',1,'wrath','Bestial Wrath','Show when Bestial Wrath is ready.')
  setting('Cooldowns',2,'rapid','Rapid Fire','Show when Rapid Fire is ready.')
  setting('Cooldowns',3,'trinkets','On-use trinkets','Show equipped trinkets with a usable effect.')
  setting('Cooldowns',4,'traps','Traps','Show traps when available.')
  setting('Cooldowns',5,'doubleBurst','Split cooldown icon','Show two ready abilities or trinkets in one diagonal badge.')
- setting('Cooldowns',6,'burstWarning','Three-second warning','When none are ready, count down the next available cooldown.')
+ setting('Cooldowns',6,'burstWarning','Three-second warning','Count down the next cooldown in an unused badge slot.')
  option('Appearance',2,'Round icons','Use circular icons for both specializations.',
   function() return db.roundIcons==true end,function(v) db.roundIcons=v end)
  setting('Appearance',3,'hawkCount','Hawk timers','Show remaining summon times below the Hawk tile.','bm')
@@ -2153,12 +2253,12 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    local detail=timing(cd.startTime,cd.duration,cd.isEnabled)
    return state and state~=detail and (state..' ('..detail..')') or detail
   end
-  print('FNS',work.profile(),'combat',InCombatLockdown(),'display',F:IsShown(),'badge',badge:IsShown(),'split',badge:IsShown() and badge.split or false,'warning',work.soonText:IsShown(),'attackable target',read(UnitCanAttack,'player','target')==true)
+  print(work.version,work.profile(),'combat',InCombatLockdown(),'display',F:IsShown(),'badge',badge:IsShown(),'split',badge:IsShown() and badge.split or false,'warning',work.soonText:IsShown(),'attackable target',read(UnitCanAttack,'player','target')==true)
   for key,name in pairs({wrath='Bestial Wrath',rapid='Rapid Fire'}) do
    local id=burstIDs[key]
    local cd=id and read(C_Spell.GetSpellCooldown,id)
    print(name,not enabled(key) and 'disabled' or not id and 'not found in spellbook'
-    or describe(cd),
+    or work.pendingUse(key) and 'confirming use' or describe(cd),
     'usable',id and tostring((read(C_Spell.IsSpellUsable,id))) or 'unknown')
   end
   print('Traps',enabled('traps') and 'enabled' or 'disabled','found',#traps,'badge',trapBadge:IsShown())
@@ -2189,7 +2289,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   elseif slot:IsShown() then
    display=slot.native and slot.native:IsShown() and 'native' or read(slot.text.GetText,slot.text) or 'blank'
   end
-  print('FNS 2.0.0-beta1 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none',
+  print(work.version..' combat',InCombatLockdown(),'last player cast',work.lastCast or 'none',
    'aura scan',work.canScan() and 'allowed' or 'restricted','target ID',currentGUID and 'known' or 'unknown',
    'cast ID',work.castSource or 'none','book',pendingResolve and 'deferred' or 'scanned',
    'SS timer',display,'green glow',lastGreen and 'on' or 'off')
@@ -2216,9 +2316,9 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
    if missing==nil then return 'unknown' end
    return missing and 'missing' or 'active'
   end
-  print('FNS 2.0.0-beta1',scanStatus)
+  print(work.version,scanStatus)
   print('Trueshot Aura',status('trueshot',trueshotID,missingTrueshot))
-  print('Aspect of the Hawk',status('aspect',aspectID,missingAspect))
+  print('Aspect of the Hawk',status('aspect',aspectID,missingAspect),work.cheetah and enabled('quietCheetah') and 'quiet during Cheetah' or '')
   if not enabled('sting') then print('Serpent Sting disabled')
   elseif not UnitExists('target') then print('Serpent Sting: no target')
   else
@@ -2227,7 +2327,7 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
   end
   return
  elseif cmd=='why' then
-  print('FNS 2.0.0-beta1',work.profile(),table.concat(tiles[work.profile()],' + '))
+  print(work.version,work.profile(),table.concat(tiles[work.profile()],' + '))
   if UnitExists('target') then
    local function status(k)
     return aura(k) and 'active' or work.auras[k].unknown and 'unknown' or 'missing'

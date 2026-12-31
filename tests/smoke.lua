@@ -15,7 +15,7 @@ tinsert=table.insert; tremove=table.remove; format=string.format; max=math.max; 
 function noop() end
 function wipe(x) for k in pairs(x) do x[k]=nil end end
 function securecallfunction(fn,...) return fn(...) end
-local outlines={}
+local outlines,beads={},{}
 local frames,buttons,autoSpec={},{}
 local options={}
 function CreateFrame(kind,name,layer,template,level)
@@ -46,15 +46,17 @@ function CreateFrame(kind,name,layer,template,level)
  obj.isOption=kind=='CheckButton'
  obj.SetShown=function(self,value) self.shown=value end
  obj.GetChecked=function(self) return self.checked end
- obj.SetPoint=function(self,point,relative,anchor) self.point,self.anchor,self.relative=point,anchor,relative end
+ obj.SetPoint=function(self,point,relative,anchor,x,y) self.point,self.anchor,self.relative,self.x,self.y=point,anchor,relative,x,y end
  obj.SetSize=function(self,w,h) self.width,self.height=w,h end
  obj.GetWidth=function(self) return self.width or 64 end
  obj.GetHeight=function(self) return self.height or 64 end
  if kind=='Frame' then table.insert(frames,obj) end
  if kind=='Button' then table.insert(buttons,obj) end
- if kind==ForeverNextShotFrame and layer=='BACKGROUND' and level==-1 then
+ if kind==ForeverNextShotFrame and layer=='BACKGROUND' and level==1 then table.insert(beads,obj) end
+ if kind==ForeverNextShotFrame and layer=='BACKGROUND' and (level==-1 or level==-2) then
   table.insert(outlines,obj)
-  obj.SetColorTexture=function(self,r,g) self.red=r>g; self.green=g>r end
+  obj.SetVertexColor=function(self,r,g,b,a) self.red=r>g; self.green=g>r; self.intensity=a end
+  obj.SetTexCoord=function(self,l,r,top,bottom) self.u1,self.u2,self.top,self.bottom=l,r,top,bottom end
  end
  if type(name)=='string' then _G[name]=obj end
  return setmetatable(obj,{__index=function(_,k)
@@ -111,7 +113,7 @@ event('UNIT_AURA','target',{isFullUpdate=true}); pending()
 assert(reads==6)
 -- Target auras can become readable through updated IDs alone, without addedAuras.
 local empty=C_UnitAuras.GetAuraDataByIndex
-assert(outlines[1].shown and outlines[1].red and not outlines[2].red)
+assert(outlines[1].shown and outlines[1].red and outlines[2].shown and outlines[2].green)
 -- First sight of another hunter's Mark, with no local cast or UNIT_AURA.
 do
  local guid=UnitGUID
@@ -127,7 +129,7 @@ do
    timer=row.slots[1].text
   end
  end
- assert(timer and timer.textValue=='30 s' and not outlines[1].red,'foreign Mark remaining time')
+ assert(timer and timer.textValue=='30 s' and not outlines[1].shown,'foreign Mark remaining time')
  t=t+1
  event('SPELL_UPDATE_COOLDOWN'); pending()
  assert(timer.textValue=='29 s','foreign Mark countdown')
@@ -146,13 +148,13 @@ C_UnitAuras.GetAuraDataByIndex=function(_,i,filter)
  return effects[i]
 end
 event('UNIT_AURA','target',{updatedAuraInstanceIDs={71}}); pending()
-assert(outlines[1].shown and not outlines[1].red,'Mark glow stuck')
+assert(not outlines[1].shown and outlines[2].shown and outlines[2].green,'Mark glow stuck')
 effects[2]={spellId=25295,auraInstanceID=72,expirationTime=t+15}
 event('UNIT_AURA','target',{updatedAuraInstanceIDs={72}}); pending()
 assert(not outlines[1].shown and not outlines[2].shown,'Sting glow stuck')
 effects={}
 event('UNIT_AURA','target',{removedAuraInstanceIDs={71,72}}); pending()
-assert(outlines[1].shown and outlines[1].red and not outlines[2].red)
+assert(outlines[1].shown and outlines[1].red and outlines[2].shown and outlines[2].green)
 event('UNIT_SPELLCAST_SUCCEEDED','player','cast1',14325)
 event('UNIT_SPELLCAST_SUCCEEDED','player','cast2',25295)
 pending()
@@ -241,10 +243,10 @@ event('UNIT_AURA','target',{isFullUpdate=true}); pending()
 assert(not outlines[1].shown,'unrelated combat aura erased estimate')
 t=t+14
 event('SPELL_UPDATE_COOLDOWN'); pending()
-assert(outlines[1].shown and not outlines[1].red,'Sting expiry')
+assert(not outlines[1].shown and outlines[2].shown and outlines[2].green,'Sting expiry')
 event('UNIT_SPELLCAST_SENT','player','SECRET','sting2',25295)
 event('UNIT_SPELLCAST_SUCCEEDED','player','other','SECRET'); pending()
-assert(outlines[1].shown,'unmatched cast counted')
+assert(outlines[2].shown,'unmatched cast counted')
 event('PLAYER_TARGET_CHANGED'); pending()
 assert(unknownTarget(),'old target estimates carried over')
 
@@ -315,7 +317,7 @@ do
  switchTarget('during-dispel')
  event('UNIT_SPELLCAST_SUCCEEDED','player','dispelled',25295); pending()
  switchTarget('dispel')
- assert(not tracked(3) and outlines[1].shown and outlines[1].green,'late success resurrected Sting')
+ assert(not tracked(3) and not outlines[1].shown and outlines[2].shown and outlines[2].green,'late success resurrected Sting')
  event('UNIT_SPELLCAST_SENT','player','SECRET','newcast',25295)
  event('UNIT_SPELLCAST_SUCCEEDED','player','newcast',25295); pending()
  assert(tracked(3),'dispel blocked a new application')
@@ -324,11 +326,11 @@ do
  switchTarget('sting-owner')
  event('UNIT_AURA','target',{addedAuras={mark,sting}}); pending()
  event('UNIT_AURA','target',{removedAuraInstanceIDs={402}}); pending()
- assert(outlines[1].shown and outlines[1].green)
+ assert(not outlines[1].shown and outlines[2].shown and outlines[2].green)
  local hidden={spellId=25295,sourceUnit='SECRET',auraInstanceID=403,
   isFromPlayerOrPlayerPet=true,expirationTime=t+12}
  event('UNIT_AURA','target',{addedAuras={hidden}}); pending()
- assert(not outlines[1].shown and diagnostic(3)[5]=='12.0s','hidden caster lost player Sting')
+ assert(not outlines[2].shown and diagnostic(3)[5]=='12.0s','hidden caster lost player Sting')
  local timer
  for _,row in ipairs(frames) do
   if row.shown and row.slots and row.slots[2] and row.slots[2].shown
@@ -339,7 +341,7 @@ do
  event('SPELL_UPDATE_COOLDOWN'); pending()
  assert(timer.shown and timer.text.textValue=='11 s','hidden caster countdown stalled')
  event('UNIT_AURA','target',{removedAuraInstanceIDs={403}}); pending()
- assert(not timer.shown and outlines[1].shown and outlines[1].green,'Sting removal left timer visible')
+ assert(not timer.shown and not outlines[1].shown and outlines[2].shown and outlines[2].green,'Sting removal left timer visible')
  hidden.isFromPlayerOrPlayerPet='SECRET'
  event('UNIT_AURA','target',{addedAuras={hidden}}); pending()
  assert(not tracked(3),'unverified caster counted as player')
@@ -351,7 +353,7 @@ do
  event('UNIT_SPELLCAST_SUCCEEDED','player','lastSecond',25295); pending()
  t=t+.3
  event('UNIT_AURA','target',{removedAuraInstanceIDs={402}}); pending()
- assert(not outlines[1].shown and diagnostic(3)[5]=='14.7s','old expiry erased in-flight Sting')
+ assert(not outlines[2].shown and diagnostic(3)[5]=='14.7s','old expiry erased in-flight Sting')
 end
 switchTarget('combat-A')
 event('UNIT_SPELLCAST_SENT','player','SECRET','markA',14325)
@@ -371,7 +373,7 @@ switchTarget('SECRET')
 assert(unknownTarget(),'secret GUID reused across targets')
 t=t+16
 switchTarget('combat-A')
-assert(outlines[1].shown and not outlines[1].red,'Sting expired while away from A')
+assert(not outlines[1].shown and outlines[2].shown and outlines[2].green,'Sting expired while away from A')
 event('UNIT_SPELLCAST_SENT','player','SECRET','lateA',25295)
 switchTarget('combat-B')
 event('UNIT_SPELLCAST_SUCCEEDED','player','lateA','SECRET')
@@ -382,7 +384,7 @@ event('UNIT_SPELLCAST_SUCCEEDED','player','markB',14325); pending()
 assert(tracked(2) and not tracked(3),'late Sting leaked to B')
 t=t+16
 switchTarget('combat-A')
-assert(outlines[1].shown and not outlines[1].red,'late Sting failed to expire')
+assert(not outlines[1].shown and outlines[2].shown and outlines[2].green,'late Sting failed to expire')
 switchTarget('combat-C')
 event('UNIT_SPELLCAST_SENT','player','SECRET','lateMark',14325)
 switchTarget('combat-D')
@@ -410,9 +412,9 @@ assert(tracked(2) and not tracked(3),'delta Mark or foreign Sting')
 event('UNIT_AURA','target',{addedAuras={
  {spellId=25295,auraInstanceID=93,sourceUnit='player'},
 }}); pending()
-assert(not outlines[1].shown,'delta-only player Sting')
+assert(not outlines[2].shown,'delta-only player Sting')
 event('UNIT_AURA','target',{removedAuraInstanceIDs={91,93}}); pending()
-assert(outlines[1].red and not outlines[2].red,'delta-only removal')
+assert(outlines[1].red and outlines[2].shown and outlines[2].green,'delta-only removal')
 
 -- Aura first, then success, with and without a readable SENT event.
 event('UNIT_SPELLCAST_SENT','player','SECRET','earlyMark',14325)
@@ -428,7 +430,7 @@ SlashCmdList.FOREVERNEXTSHOT('debuffs')
 print=output
 assert(messages[2][5]=='108.0s' and messages[3][5]=='13.0s','success replaced aura expiry')
 event('UNIT_AURA','target',{removedAuraInstanceIDs={95,96}}); pending()
-assert(outlines[1].shown and outlines[1].red and not outlines[2].red,'success lost removal IDs')
+assert(outlines[1].shown and outlines[1].red and outlines[2].shown and outlines[2].green,'success lost removal IDs')
 
 event('UNIT_AURA','target',{addedAuras={
  {spellId=25295,auraInstanceID=97,sourceUnit='player',expirationTime=t+3},
@@ -448,7 +450,7 @@ C_UnitAuras.GetAuraDataByIndex=function(_,index,filter)
  end
 end
 event('UNIT_AURA','target',{isFullUpdate=true}); pending()
-assert(outlines[1].red and outlines[2].red,'unfiltered player Sting')
+assert(outlines[1].shown and outlines[1].red and not outlines[2].shown,'unfiltered player Sting')
 do
  local visible=false
  C_Secrets.ShouldAurasBeSecret=function() return not visible end
@@ -471,7 +473,7 @@ do
  event('UNIT_AURA','target',{removedAuraInstanceIDs={101,102}})
  visible=false
  pending()
- assert(outlines[1].red and not outlines[2].red,'retry missed confirmed Mark ID')
+ assert(outlines[1].red and outlines[2].shown and outlines[2].green,'retry missed confirmed Mark ID')
  visible=true
  event('SPELL_RANGE_CHECK_UPDATE'); pending()
  assert(not outlines[1].shown,'range change did not rescan')
@@ -508,7 +510,7 @@ do
  end
  t=t+retry.delay
  retry.fn(); pending()
- assert(diagnostic(2)[4]=='confirmed' and outlines[1].green,'post-combat retry missed foreign Mark')
+ assert(diagnostic(2)[4]=='confirmed' and not outlines[1].shown and outlines[2].shown and outlines[2].green,'post-combat retry missed foreign Mark')
  C_UnitAuras.GetAuraDataByIndex=scan
 end
 function UnitGUID() return 'b' end
@@ -813,14 +815,67 @@ for _,spec in ipairs({'mm','bm'}) do
    if index==1 and filter=='HARMFUL' then return {spellId=14325,expirationTime=t+120} end
   end
   event('UNIT_AURA','target',{isFullUpdate=true}); pending()
-  for i=3,6 do assert(outlines[i].shown and outlines[i].green,'Sting-only glow on '..spec) end
+  for i=3,6,2 do
+   assert(not outlines[i].shown and outlines[i+1].shown and outlines[i+1].green,'Sting-only glow on '..spec)
+  end
   C_UnitAuras.GetAuraDataByIndex=empty
   event('UNIT_AURA','target',{isFullUpdate=true}); pending()
  end
 end
+-- The two colors share one footprint. Solo reminders use the full, softer glow.
+do
+ local profile=db.profiles.bm
+ local oldSize,aimed,mark,sting=db.size,profile.aimed,profile.mark,profile.sting
+ for _,size in ipairs({24,64,200}) do
+  for _,dual in ipairs({true,false}) do
+   db.size,profile.aimed=size,dual
+   local diameter
+   for state=3,0,-1 do
+    profile.mark,profile.sting=state>=2,state%2==1
+    event('SPELL_UPDATE_COOLDOWN'); pending()
+    for j=1,2 do
+     local red,green=outlines[2*j+1],outlines[2*j+2]
+     local visible=dual or j==1
+     local tile=j==1 and left or right
+     assert(tile.ring.texture:match('/ShotRim$') and tile.ring.relative==tile)
+     assert(tile.ring.width==size and tile.ring.x==0 and tile.ring.y==0,'offset gold rim')
+     assert(red.texture:match('/GlowDisc$') and green.texture==red.texture)
+     assert(red.shown==(visible and profile.mark) and green.shown==(visible and profile.sting))
+     if visible and state>0 then
+      local outer=green.shown and green or red
+      assert(outer.x==(j==1 and size/2 or f.width-size/2) and outer.y==0,'off-center halo')
+      diameter=diameter or outer.width
+      assert(outer.height==diameter and outer.width==diameter,'glow footprint changed')
+      assert(outer.u1==0 and outer.u2==.25,'incorrect round glow')
+      if state==3 then
+       assert(red.x==green.x and red.y==green.y and red.width==green.width and red.height==green.height)
+       assert(red.top==.5 and red.bottom==1 and green.top==1 and green.bottom==.5)
+       assert(red.intensity==1 and green.intensity==1)
+      else
+       assert(outer.top==0 and outer.bottom==.5 and outer.intensity<1,'solo halo clipped or too bright')
+      end
+     end
+     for b=2*j-1,2*j do
+      local bead=beads[b]
+      assert(bead.shown==(green.shown and (size>=32 or b==1 or b==4)),'Sting drop leaked')
+      if bead.shown then
+       assert(bead.y<0 and (bead.x>green.x)==(b%2==0),'Sting drop outside lower arc')
+       local r=math.sqrt((bead.x-green.x)^2+bead.y^2)
+       assert(r>size/2 and r<green.width/2,'Sting drop outside glow')
+       assert(-bead.y+bead.height/2<size/2+math.ceil(4+6*math.max(1,size/48)),'Sting drop reached timer')
+      end
+     end
+    end
+   end
+  end
+ end
+ db.size,profile.aimed,profile.mark,profile.sting=oldSize,aimed,mark,sting
+end
 db.roundIcons=false
 event('SPELL_UPDATE_COOLDOWN'); pending()
-assert(outlines[1].red and outlines[2].green,'square reminders lost color')
+assert(outlines[1].red and outlines[2].green and outlines[1].width==outlines[2].width,'square reminders lost color')
+assert(outlines[1].u1==.5 and outlines[2].u2==1 and outlines[1].top==.5 and outlines[2].top==1)
+for i=1,4 do assert(beads[i].shown and beads[i].y<0,'square mode lost bottom drop') end
 -- Opening with Hawk restricts aura scans without changing the target.
 do
  local lockdown,secrets,guid=InCombatLockdown,C_Secrets.ShouldAurasBeSecret,UnitGUID
@@ -835,9 +890,9 @@ do
  event('UNIT_AURA','target',{isFullUpdate=true}); pending()
  assert(outlines[1].shown and outlines[1].red and outlines[2].green,'restricted retry lost reminders')
  event('UNIT_AURA','target',{addedAuras={{spellId=14325,sourceUnit='party1',expirationTime=t+30}}}); pending()
- assert(outlines[1].shown and outlines[1].green,'teammate Mark should leave Sting reminder')
+ assert(not outlines[1].shown and outlines[2].shown and outlines[2].green,'teammate Mark should leave Sting reminder')
  event('UNIT_SPELLCAST_SUCCEEDED','player','pullSting',25295); pending()
- assert(not outlines[1].shown,'Sting did not clear last reminder')
+ assert(not outlines[1].shown and not outlines[2].shown,'Sting did not clear last reminder')
  UnitGUID=function() return 'different-mob' end
  event('PLAYER_TARGET_CHANGED'); pending()
  assert(unknownTarget(),'opening reminders leaked to a new target')
@@ -887,6 +942,39 @@ event('UNIT_AURA','player',{removedAuraInstanceIDs={777}}); pending()
 assert(buff.shown and buff.badgeTexture==rank,'Trueshot removal in combat')
 event('UNIT_AURA','player',{addedAuras={{spellId=rank,auraInstanceID=779}}}); pending()
 assert(not buff.shown)
+-- Cheetah is deliberate. Only the missing Hawk prompt should go quiet.
+do
+ local lookup=C_UnitAuras.GetPlayerAuraBySpellID
+ local profile=db.profiles[db.spec]
+ function InCombatLockdown() return false end
+ C_Secrets.ShouldAurasBeSecret=function() return false end
+ C_SpellBook.IsSpellKnown=function(id) return id==rank or id==20904 or id==25296 end
+ C_UnitAuras.GetPlayerAuraBySpellID=function(id)
+  if id==5118 then return {spellId=id,auraInstanceID=780} end
+  return lookup(id)
+ end
+ event('SPELLS_CHANGED'); pending()
+ assert(not buff.shown,'Hawk nagged during Cheetah on initial scan')
+ profile.quietCheetah=false
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(buff.shown and buff.badgeTexture==25296,'quiet mode toggle ignored')
+ profile.quietCheetah=nil
+ function InCombatLockdown() return true end
+ C_Secrets.ShouldAurasBeSecret=function() return true end
+ event('PLAYER_REGEN_DISABLED'); pending()
+ assert(not buff.shown,'combat entry discarded Cheetah')
+ event('UNIT_AURA','player',{removedAuraInstanceIDs={777}}); pending()
+ assert(buff.shown and buff.badgeTexture==rank,'Cheetah hid missing Trueshot')
+ event('UNIT_AURA','player',{addedAuras={{spellId=rank,auraInstanceID=781}}}); pending()
+ assert(not buff.shown,'Hawk returned while Cheetah still active')
+ event('UNIT_AURA','player',{removedAuraInstanceIDs={780}}); pending()
+ assert(buff.shown and buff.badgeTexture==25296,'Hawk reminder missing after Cheetah ended')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','cheetah',5118); pending()
+ assert(not buff.shown,'restricted Cheetah cast ignored')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','other',13163); pending()
+ assert(buff.shown,'quiet mode suppressed unrelated aspect')
+ C_UnitAuras.GetPlayerAuraBySpellID=lookup
+end
 -- Time and the GCD must not change ready badges.
 local burst,trap
 for _,frame in ipairs(frames) do
@@ -947,6 +1035,57 @@ gcd=0
 event('SPELL_UPDATE_COOLDOWN'); pending()
 assert(burst.shown and trap.shown,'badges did not return after cooldown')
 do
+ local savedCD,lookup,itemCD= C_Spell.GetSpellCooldown,GetItemSpell,GetInventoryItemCooldown
+ local inventory,texture=GetInventoryItemID,GetInventoryItemTexture
+ local start=t
+ function GetInventoryItemID(_,slot) return slot end
+ function GetInventoryItemTexture(_,slot) return 500+slot end
+ function GetItemSpell(item) return 'Use',9000+item end
+ function GetInventoryItemCooldown() return 0,0,1 end
+ -- Same-frame macro. No personal cooldown data until after success.
+ gcd=1.5
+ event('UNIT_SPELLCAST_SENT','player','SECRET','use13',9013)
+ assert(splitShows(19574,3045),'send alone changed badge')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','use13','SECRET')
+ local retry=timers[#timers]
+ event('UNIT_SPELLCAST_SUCCEEDED','player','bw',19574)
+ assert(splitShows(3045,514),'Wrath or used trinket stayed lit')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','rf',3045)
+ assert(burst.shown and not burst.split and burst.badgeTexture==514,'Rapid stayed lit before HUD refresh')
+ pending()
+ assert(burst.shown and not burst.split and burst.badgeTexture==514,'stale GCD restored used icons')
+ -- A shared lockout becomes readable without a second bag event.
+ function GetInventoryItemCooldown() return start,20,1 end
+ t=t+retry.delay
+ retry.fn()
+ local nextRetry=timers[#timers]
+ pending()
+ assert(not burst.shown,'shared lockout missed by burst retry')
+ C_Spell.GetSpellCooldown=function(id)
+  if id==19574 or id==3045 then return {isActive=true,isOnGCD=true,startTime=start,duration=60} end
+  return savedCD(id)
+ end
+ t=start+2
+ nextRetry.fn(); pending()
+ assert(not burst.shown,'GCD overrode a readable personal cooldown')
+ -- When the item cast is hidden, the bag event can precede cooldown data.
+ function GetItemSpell() return 'Use','SECRET' end
+ function GetInventoryItemCooldown() return 0,0,1 end
+ event('BAG_UPDATE_COOLDOWN')
+ local bagRetry=timers[#timers]
+ pending()
+ assert(splitShows(513,514),'invisible item spell ID hid ready trinkets')
+ function GetInventoryItemCooldown() return start,20,1 end
+ t=t+bagRetry.delay
+ bagRetry.fn(); pending()
+ assert(not burst.shown,'stale bag snapshot left trinkets on screen')
+ C_Spell.GetSpellCooldown,GetItemSpell,GetInventoryItemCooldown=savedCD,lookup,itemCD
+ GetInventoryItemID,GetInventoryItemTexture=inventory,texture
+ gcd=0
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(splitShows(19574,3045),'ready icons did not recover')
+end
+do
  function InCombatLockdown() return false end
  local start=t
  C_Spell.GetSpellCooldown=function(id)
@@ -968,6 +1107,15 @@ do
   assert(not wake.canceled and math.abs(wake.delay-5)<.01,'missing advance warning wake')
   t=t+wake.delay; wake.fn(); pending()
   assert(f.shown and burst.shown and burst.badgeTexture==3045 and burst.lastText=='3' and burst.brightness<1,'no upcoming Rapid Fire')
+  local shared=GetInventoryItemCooldown
+  GetInventoryItemCooldown=function(_,index)
+   if index==13 then return 0,0,1 end
+   return shared()
+  end
+  event('BAG_UPDATE_COOLDOWN'); pending()
+  assert(splitShows(3045,513) and burst.halves[1].brightness<1 and burst.halves[2].brightness==1,
+   'held trinket suppressed Rapid warning')
+  GetInventoryItemCooldown=shared
   profile.burstWarning=false
   event('SPELL_UPDATE_COOLDOWN'); pending()
   assert(not f.shown,'disabled warning still visible')
@@ -975,9 +1123,13 @@ do
   assert(math.abs(wake.delay-3)<.01,'missing cooldown-only expiry wake')
   t=t+wake.delay; wake.fn(); pending()
   assert(f.shown and burst.shown and burst.brightness==1 and not burst.split and not burst.halves[1].art.shown and not burst.halves[2].art.shown,'cooldown-only HUD or shared lockout')
+  profile.burstWarning=true
+  event('BAG_UPDATE_COOLDOWN'); pending()
+  assert(splitShows(3045,513) and burst.halves[1].brightness==1 and burst.halves[2].brightness<1,
+   'held Rapid suppressed trinket countdown')
   t=start+10.1
   event('BAG_UPDATE_COOLDOWN'); pending()
-  assert(splitShows(3045,513),'trinket not visible beside Rapid')
+  assert(splitShows(3045,513) and burst.halves[2].brightness==1,'trinket did not light up beside Rapid')
   profile.rapid=false
   event('SPELL_UPDATE_COOLDOWN'); pending()
   assert(splitShows(513,514),'dual trinket order')

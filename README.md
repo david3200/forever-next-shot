@@ -11,11 +11,13 @@ With **Arcane Shot with two Hawks** enabled, the Hawk icon switches to Arcane Sh
 
 ## V2 playtest
 
-Both profiles share one cooldown badge. When two cooldowns are ready, a gold diagonal separates the first (upper left) from the second (lower right). A single ready ability uses the full badge. The order is Bestial Wrath, Rapid Fire, upper trinket, then lower trinket. Holding one cooldown leaves the second visible. Holding two can still hide a third. If nothing is ready, a dim icon counts down the last three seconds of the next readable cooldown. The warning means **coming up**, not a prompt to wait. Toggle either feature separately under **Cooldowns**.
+Both profiles share one cooldown badge. When two cooldowns are ready, a gold diagonal separates the first (upper left) from the second (lower right). Priority is Bestial Wrath, Rapid Fire, upper trinket, then lower trinket. When one is ready, the next readable cooldown can count down in the spare half for its last three seconds. The ready half stays bright and the upcoming half is dim. Two ready cooldowns take priority over a warning. When nothing is ready, the warning uses the whole badge. Toggle the split and warning separately under **Cooldowns**.
 
-In Marksmanship, Arcane and Aimed stay in place with Sniper below. A global cooldown alone shows a swipe without countdown digits. Sniper only shows **Ready** when the addon can verify readiness and the shot is usable.
+**Auras > Quiet Hawk during Cheetah** is on by default for both profiles. While Aspect of the Cheetah is active, only the missing Hawk reminder is muted. Missing Trueshot still appears in the upper left when the HUD is visible. When Cheetah ends, Hawk reminders resume. Turn this off to keep a prompt to switch back.
 
-In **Beast Mastery ? Abilities**, use **Hawk grace period** to choose how much an Arcane Shot may delay the next Hawk refresh. Choose **0 s** for strict timing, **0.5 s** for a small allowance, or **1 s** for the original behavior. This only affects **Arcane Shot with two Hawks**.
+In Marksmanship, Arcane and Aimed stay in place with a larger 26-unit Sniper icon below. A global cooldown alone shows a swipe without countdown digits. Sniper only shows **Ready** when the addon can verify readiness and the shot is usable.
+
+In **Beast Mastery > Abilities**, use **Hawk grace period** to choose how much an Arcane Shot may delay the next Hawk refresh. Choose **0 s** for strict timing, **0.5 s** for a small allowance, or **1 s** for the original behavior. This only affects **Arcane Shot with two Hawks**.
 
 ## Installation
 
@@ -65,7 +67,7 @@ Open `/fns` outside combat and switch **Editing profile** to compare the sample 
 
 In both previews above, the timers below Aimed Shot show **1:23** for Hunter’s Mark and **9 s** for Serpent Sting.
 
-The preview shows both reminder colors so you can see how they fit around the icons. During gameplay, look for **red along the top** for Hunter’s Mark and **green along the bottom** for Serpent Sting when both are missing.
+The preview shows both reminders in one glow. Red on top means Hunter?s Mark is missing. Green below with poison droplets means Serpent Sting is missing. When only one is missing, its color fills the whole glow at a softer intensity. Square mode uses the same cues around the entire tracker.
 
 | Indicator | Meaning |
 | --- | --- |
