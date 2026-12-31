@@ -40,6 +40,7 @@ function CreateFrame(kind,name,layer,template,level)
   if type(kind)=='table' and kind.isOption then options[value]=kind end
   if value=='Auto-detect specialization' then autoSpec=kind end
  end
+ obj.GetText=function(self) return self.textValue end
  obj.SetChecked=function(self,value) self.checked=value end
  obj.isOption=kind=='CheckButton'
  obj.SetShown=function(self,value) self.shown=value end
@@ -110,6 +111,34 @@ assert(reads==6)
 -- Target auras can become readable through updated IDs alone, without addedAuras.
 local empty=C_UnitAuras.GetAuraDataByIndex
 assert(outlines[1].shown and outlines[1].red and not outlines[2].red)
+-- First sight of another hunter's Mark, with no local cast or UNIT_AURA.
+do
+ local guid=UnitGUID
+ function UnitGUID() return 'already-marked' end
+ local mark={spellId=14325,sourceUnit='party1',auraInstanceID=70,expirationTime=t+30}
+ C_UnitAuras.GetAuraDataByIndex=function(unit,i,filter)
+  if unit=='target' and i==1 and filter=='HARMFUL' then return mark end
+ end
+ event('PLAYER_TARGET_CHANGED'); pending()
+ local timer
+ for _,row in ipairs(frames) do
+  if row.shown and row.slots and #row.slots==2 and row.slots[1].shown then
+   timer=row.slots[1].text
+  end
+ end
+ assert(timer and timer.textValue=='30 s' and not outlines[1].red,'foreign Mark remaining time')
+ t=t+1
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(timer.textValue=='29 s','foreign Mark countdown')
+ function UnitGUID() return 'hidden-expiration' end
+ mark.expirationTime='SECRET'
+ event('PLAYER_TARGET_CHANGED'); pending()
+ assert(timer.textValue=='2:00','foreign Mark without a readable or native timer')
+ UnitGUID=guid
+ C_UnitAuras.GetAuraDataByIndex=function() end
+ event('PLAYER_TARGET_CHANGED'); pending()
+ assert(outlines[1].red,'foreign Mark leaked to next target')
+end
 local effects={{spellId=14325,auraInstanceID=71,expirationTime=t+120}}
 C_UnitAuras.GetAuraDataByIndex=function(_,i,filter)
  if filter=='HARMFUL|PLAYER' then return effects[i+1] end
@@ -152,7 +181,7 @@ cd={isActive=false}
 C_SpellBook.IsSpellKnown=function(id) return id==20904 or id==14325 or id==25295 end
 C_UnitAuras.GetAuraDataByIndex=function(unit,index)
  if unit=='target' and index==1 then
-  return {spellId=14325,auraInstanceID=19,expirationTime='SECRET'}
+  return {spellId=14325,sourceUnit='party1',auraInstanceID=19,expirationTime='SECRET'}
  end
 end
 C_UnitAuras.GetAuraDuration=function(unit,id)
@@ -164,6 +193,21 @@ event('PLAYER_TARGET_CHANGED')
 pending()
 SlashCmdList.FOREVERNEXTSHOT('bm')
 assert(native=='mark duration')
+C_UnitAuras.GetAuraDuration=nil
+local function diagnostic(index)
+ local rows,original={},print
+ print=function(...) rows[#rows+1]={...} end
+ SlashCmdList.FOREVERNEXTSHOT('debuffs')
+ print=original
+ return rows[index]
+end
+local function tracked(index)
+ local state=diagnostic(index)[4]
+ return state=='estimated' or state=='confirmed'
+end
+local function unknownTarget()
+ return not outlines[1].shown and diagnostic(2)[4]=='unknown' and diagnostic(3)[4]=='unknown'
+end
 
 -- Combat can hide the success ID and omit our debuffs from a nonempty list.
 SlashCmdList.FOREVERNEXTSHOT('mm')
@@ -175,11 +219,11 @@ C_UnitAuras.GetAuraDataByAuraInstanceID=C_UnitAuras.GetAuraDataByIndex
 event('PLAYER_TARGET_CHANGED')
 event('PLAYER_REGEN_DISABLED')
 pending()
-assert(outlines[1].shown and outlines[1].red and not outlines[2].red)
+assert(unknownTarget())
 event('UNIT_SPELLCAST_SENT','player','SECRET','mark1',14325)
 event('UNIT_SPELLCAST_SUCCEEDED','player','mark1','SECRET')
 pending()
-assert(outlines[1].shown and not outlines[1].red,'combat Mark')
+assert(tracked(2) and not outlines[1].shown,'combat Mark')
 event('UNIT_SPELLCAST_SENT','player','SECRET','sting1',25295)
 event('UNIT_SPELLCAST_SUCCEEDED','player','sting1','SECRET')
 pending()
@@ -201,7 +245,7 @@ event('UNIT_SPELLCAST_SENT','player','SECRET','sting2',25295)
 event('UNIT_SPELLCAST_SUCCEEDED','player','other','SECRET'); pending()
 assert(outlines[1].shown,'unmatched cast counted')
 event('PLAYER_TARGET_CHANGED'); pending()
-assert(outlines[1].red and not outlines[2].red,'old target estimates carried over')
+assert(unknownTarget(),'old target estimates carried over')
 
 -- Combat may hide auras while still exposing a stable target GUID.
 local combatGUID
@@ -210,6 +254,104 @@ local function switchTarget(guid)
  combatGUID=guid
  event('PLAYER_TARGET_CHANGED'); pending()
 end
+do
+ -- SENT can expose only the cast GUID. The matching success belongs to A.
+ switchTarget('hidden-A')
+ event('UNIT_SPELLCAST_SENT','player','SECRET','hidden','SECRET')
+ switchTarget('hidden-B')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','hidden',25295); pending()
+ assert(unknownTarget(),'hidden send leaked to B')
+ switchTarget('hidden-A')
+ assert(diagnostic(3)[5]=='15.0s','hidden send lost original target')
+
+ switchTarget('delta')
+ local nativeIDs={}
+ C_UnitAuras.GetAuraDuration=function(unit,id)
+  assert(unit=='target')
+  nativeIDs[id]=true
+  return 'duration'
+ end
+ local mark={spellId=14325,sourceUnit='party1',auraInstanceID=401,expirationTime=t+30}
+ local sting={spellId=25295,sourceUnit='player',auraInstanceID=402,expirationTime=t+5}
+ event('UNIT_AURA','target',{addedAuras={mark,sting}}); pending()
+ assert(nativeIDs[401] and nativeIDs[402],'delta-only native timers skipped')
+ C_UnitAuras.GetAuraDuration=nil
+ local restricted=C_UnitAuras.GetAuraDataByIndex
+ C_Secrets.ShouldAurasBeSecret=function() return false end
+ C_UnitAuras.GetAuraDataByIndex=function() end
+ C_UnitAuras.GetAuraDataByAuraInstanceID=function(_,id) return id==401 and mark or sting end
+ t=t+1
+ mark.expirationTime,sting.expirationTime='SECRET','SECRET'
+ event('UNIT_AURA','target',{updatedAuraInstanceIDs={401,402}}); pending()
+ assert(diagnostic(2)[5]=='29.0s' and diagnostic(3)[5]=='4.0s','hidden update restarted timers')
+
+ sting.expirationTime=t+.5
+ C_UnitAuras.GetAuraDataByIndex=function(unit,i)
+  if unit=='target' and i==1 then return sting end
+ end
+ event('UNIT_AURA','target',{isFullUpdate=true}); pending()
+ event('UNIT_SPELLCAST_SENT','player','SECRET','reapply',25295)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','reapply',25295); pending()
+ assert(diagnostic(3)[5]=='15.0s','pre-impact Sting replaced refresh')
+ C_Secrets.ShouldAurasBeSecret=function() return true end
+ C_UnitAuras.GetAuraDataByIndex=restricted
+ C_UnitAuras.GetAuraDataByAuraInstanceID=restricted
+ t=t+1
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(diagnostic(3)[5]=='14.0s','old Sting expired during refresh')
+ event('UNIT_SPELLCAST_SENT','player','SECRET','sameMark',14325)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','sameMark',14325); pending()
+ event('UNIT_AURA','target',{updatedAuraInstanceIDs={401,402}}); pending()
+ event('UNIT_AURA','target',{removedAuraInstanceIDs={401,402}}); pending()
+ assert(not tracked(2) and not tracked(3) and outlines[1].shown and outlines[1].red and outlines[2].green,
+  'removal after refresh lost instance IDs')
+
+ switchTarget('dispel')
+ event('UNIT_SPELLCAST_SENT','player','SECRET','dispelled',25295)
+ sting.expirationTime=t+15
+ event('UNIT_AURA','target',{addedAuras={sting}}); pending()
+ event('UNIT_AURA','target',{removedAuraInstanceIDs={402}}); pending()
+ switchTarget('during-dispel')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','dispelled',25295); pending()
+ switchTarget('dispel')
+ assert(not tracked(3) and outlines[1].shown and outlines[1].green,'late success resurrected Sting')
+ event('UNIT_SPELLCAST_SENT','player','SECRET','newcast',25295)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','newcast',25295); pending()
+ assert(tracked(3),'dispel blocked a new application')
+
+ -- A readable ownership flag can be the only evidence after a hidden cast.
+ switchTarget('sting-owner')
+ event('UNIT_AURA','target',{addedAuras={mark,sting}}); pending()
+ event('UNIT_AURA','target',{removedAuraInstanceIDs={402}}); pending()
+ assert(outlines[1].shown and outlines[1].green)
+ local hidden={spellId=25295,sourceUnit='SECRET',auraInstanceID=403,
+  isFromPlayerOrPlayerPet=true,expirationTime=t+12}
+ event('UNIT_AURA','target',{addedAuras={hidden}}); pending()
+ assert(not outlines[1].shown and diagnostic(3)[5]=='12.0s','hidden caster lost player Sting')
+ local timer
+ for _,row in ipairs(frames) do
+  if row.shown and row.slots and row.slots[2] and row.slots[2].shown
+     and row.slots[2].text.textValue=='12 s' then timer=row.slots[2] end
+ end
+ assert(timer,'player Sting countdown missing from HUD')
+ t=t+1
+ event('SPELL_UPDATE_COOLDOWN'); pending()
+ assert(timer.shown and timer.text.textValue=='11 s','hidden caster countdown stalled')
+ event('UNIT_AURA','target',{removedAuraInstanceIDs={403}}); pending()
+ assert(not timer.shown and outlines[1].shown and outlines[1].green,'Sting removal left timer visible')
+ hidden.isFromPlayerOrPlayerPet='SECRET'
+ event('UNIT_AURA','target',{addedAuras={hidden}}); pending()
+ assert(not tracked(3),'unverified caster counted as player')
+
+ -- Natural expiry of the previous Sting can arrive while its refresh travels.
+ sting.expirationTime=t+.25
+ event('UNIT_AURA','target',{addedAuras={sting}}); pending()
+ event('UNIT_SPELLCAST_SENT','player','SECRET','lastSecond',25295)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','lastSecond',25295); pending()
+ t=t+.3
+ event('UNIT_AURA','target',{removedAuraInstanceIDs={402}}); pending()
+ assert(not outlines[1].shown and diagnostic(3)[5]=='14.7s','old expiry erased in-flight Sting')
+end
 switchTarget('combat-A')
 event('UNIT_SPELLCAST_SENT','player','SECRET','markA',14325)
 event('UNIT_SPELLCAST_SUCCEEDED','player','markA','SECRET'); pending()
@@ -217,15 +359,15 @@ event('UNIT_SPELLCAST_SENT','player','SECRET','stingA',25295)
 event('UNIT_SPELLCAST_SUCCEEDED','player','stingA','SECRET'); pending()
 assert(not outlines[1].shown and not outlines[2].shown,'initial combat timers')
 switchTarget('combat-B')
-assert(outlines[1].shown and outlines[1].red,'A timers leaked to B')
+assert(unknownTarget(),'A timers leaked to B')
 switchTarget('combat-A')
 assert(not outlines[1].shown and not outlines[2].shown,'lost timers on return to A')
 switchTarget('SECRET')
-assert(outlines[1].shown and outlines[1].red,'A timers leaked to unknown target')
+assert(unknownTarget(),'A timers leaked to unknown target')
 event('UNIT_AURA','target',{addedAuras={{spellId=14325,auraInstanceID=90}}}); pending()
-assert(not outlines[1].red,'anonymous Mark missing')
+assert(tracked(2),'anonymous Mark missing')
 switchTarget('SECRET')
-assert(outlines[1].red,'secret GUID reused across targets')
+assert(unknownTarget(),'secret GUID reused across targets')
 t=t+16
 switchTarget('combat-A')
 assert(outlines[1].shown and not outlines[1].red,'Sting expired while away from A')
@@ -236,7 +378,7 @@ switchTarget('combat-A')
 assert(not outlines[1].shown,'lost Sting confirmed after switching away')
 switchTarget('combat-B')
 event('UNIT_SPELLCAST_SUCCEEDED','player','markB',14325); pending()
-assert(outlines[1].shown and not outlines[1].red,'late Sting leaked to B')
+assert(tracked(2) and not tracked(3),'late Sting leaked to B')
 t=t+16
 switchTarget('combat-A')
 assert(outlines[1].shown and not outlines[1].red,'late Sting failed to expire')
@@ -245,12 +387,12 @@ event('UNIT_SPELLCAST_SENT','player','SECRET','lateMark',14325)
 switchTarget('combat-D')
 event('UNIT_SPELLCAST_SENT','player','SECRET','nextSting',25295)
 event('UNIT_SPELLCAST_SUCCEEDED','player','lateMark','SECRET'); pending()
-assert(outlines[1].red,'late Mark leaked to D')
+assert(unknownTarget(),'late Mark leaked to D')
 event('UNIT_SPELLCAST_SUCCEEDED','player','nextSting','SECRET'); pending()
-assert(outlines[2].red,'lost D Sting after late Mark')
+assert(tracked(3) and not tracked(2),'lost D Sting after late Mark')
 t=t+7
 switchTarget('combat-C')
-assert(outlines[1].shown and not outlines[1].red,'lost Mark after overlapping casts')
+assert(tracked(2) and not tracked(3),'lost Mark after overlapping casts')
 messages={}
 print=function(...) messages[#messages+1]={...} end
 SlashCmdList.FOREVERNEXTSHOT('debuffs')
@@ -263,7 +405,7 @@ event('UNIT_AURA','target',{addedAuras={
  {spellId=14325,auraInstanceID=91},
  {spellId=25295,auraInstanceID=92,sourceUnit='party1'},
 }}); pending()
-assert(outlines[1].shown and not outlines[1].red,'delta Mark or foreign Sting')
+assert(tracked(2) and not tracked(3),'delta Mark or foreign Sting')
 event('UNIT_AURA','target',{addedAuras={
  {spellId=25295,auraInstanceID=93,sourceUnit='player'},
 }}); pending()
@@ -295,7 +437,7 @@ event('UNIT_SPELLCAST_SENT','player','SECRET','refresh',25295)
 event('UNIT_SPELLCAST_SUCCEEDED','player','refresh',25295)
 t=t+2
 event('SPELL_UPDATE_COOLDOWN'); pending()
-assert(outlines[2].red,'old aura prevented a fresh Sting estimate')
+assert(tracked(3),'old aura prevented a fresh Sting estimate')
 switchTarget('SECRET')
 
 C_Secrets.ShouldAurasBeSecret=function() return false end
@@ -349,6 +491,25 @@ local report=table.concat(historyText,'\n')
 assert(#messages<=13 and report:find('combat ended') and report:find('restricted')
  and report:find('HM =80 SS =10',1,true),'post-combat history lost retarget details')
 target=true
+do
+ local scan=C_UnitAuras.GetAuraDataByIndex
+ C_Secrets.ShouldAurasBeSecret=function() return true end
+ switchTarget('post-combat')
+ event('PLAYER_REGEN_ENABLED'); pending()
+ assert(unknownTarget(),'restricted post-combat scan produced a reminder')
+ local retry=timers[#timers]
+ assert(not retry.canceled and retry.delay<.51,'missing post-combat retry')
+ C_Secrets.ShouldAurasBeSecret=function() return false end
+ C_UnitAuras.GetAuraDataByIndex=function(unit,i,filter)
+  if unit=='target' and filter=='HARMFUL' and i==1 then
+   return {spellId=14325,sourceUnit='party1',expirationTime=t+27,auraInstanceID=405}
+  end
+ end
+ t=t+retry.delay
+ retry.fn(); pending()
+ assert(diagnostic(2)[4]=='confirmed' and outlines[1].green,'post-combat retry missed foreign Mark')
+ C_UnitAuras.GetAuraDataByIndex=scan
+end
 function UnitGUID() return 'b' end
 C_UnitAuras.GetAuraDataByIndex=empty
 C_SpellBook.IsSpellKnown=function(id)
@@ -385,6 +546,51 @@ assert(not sniper.shown)
 SlashCmdList.FOREVERNEXTSHOT('toggle sniper')
 SlashCmdList.FOREVERNEXTSHOT('bm')
 assert(not sniper.shown and left.icon.texture==1293526 and right.icon.texture==20904)
+do
+ local row
+ for _,frame in ipairs(frames) do
+  if frame.parent==left and frame.slots then row=frame end
+ end
+ local first=t
+ local mode='one'
+ function GetTotemInfo(i)
+  if mode=='newest' then
+   if i==2 then return true,'Hawk',first+6,18,nil,nil,1293526 end
+   return false
+  end
+  if mode=='reverse' and i<=2 then return true,'Hawk',first+(i==1 and 6 or 0),18,nil,nil,1293526 end
+  if i==1 and mode~='hidden' then return true,'Hawk',first,18,nil,nil,1293526 end
+  if mode~='one' and i<=2 then return true,'Hawk','SECRET','SECRET',nil,nil,1293526 end
+  return false
+ end
+ event('UNIT_SPELLCAST_SUCCEEDED','player','hawk-one',1293526)
+ assert(row.shown and row.slots[1].text.textValue=='18 s','first Hawk waited for queued HUD')
+ pending()
+ t=t+6
+ event('UNIT_SPELLCAST_SUCCEEDED','player','hawk-two',1293526)
+ assert(row.slots[2].shown and row.slots[2].text.textValue=='18 s','second Hawk missing on cast')
+ t=t+2
+ row.scripts.OnUpdate(row,2)
+ local function checkBoth()
+  assert(row.slots[1].shown and row.slots[1].text.textValue=='10 s','older Hawk countdown lost')
+  assert(row.slots[2].shown and row.slots[2].text.textValue=='16 s','newer Hawk countdown lost')
+ end
+ checkBoth()
+ pending()
+ for _,state in ipairs({'one','partial','hidden','newest','reverse'}) do
+  mode=state
+  event('PLAYER_TOTEM_UPDATE'); pending()
+  checkBoth()
+ end
+ GetTotemInfo=nil
+ t=first+18.1
+ event('PLAYER_TOTEM_UPDATE'); pending()
+ assert(row.shown and row.slots[1].text.textValue=='6 s' and not row.slots[2].shown,'second Hawk lost after first expiry')
+ t=first+24.1
+ row.scripts.OnUpdate(row,6)
+ assert(not row.shown,'expired Hawk still visible')
+ pending()
+end
 -- Preview the MM profile on a hunter who has not learned Sniper or Aimed.
 C_SpellBook.IsSpellKnown=function(id) return id==14287 or id==1293526 end
 event('SPELLS_CHANGED'); pending()
@@ -575,6 +781,29 @@ end
 db.roundIcons=false
 event('SPELL_UPDATE_COOLDOWN'); pending()
 assert(outlines[1].red and outlines[2].green,'square reminders lost color')
+-- Opening with Hawk restricts aura scans without changing the target.
+do
+ local lockdown,secrets,guid=InCombatLockdown,C_Secrets.ShouldAurasBeSecret,UnitGUID
+ assert(outlines[1].shown and outlines[2].shown)
+ InCombatLockdown=function() return true end
+ C_Secrets.ShouldAurasBeSecret=function() return true end
+ event('UNIT_SPELLCAST_SUCCEEDED','player','pullHawk',1293241)
+ event('PLAYER_REGEN_DISABLED'); pending()
+ assert(outlines[1].shown and outlines[1].red and outlines[2].shown and outlines[2].green,
+  'Hawk pull erased known missing debuffs')
+ t=t+2
+ event('UNIT_AURA','target',{isFullUpdate=true}); pending()
+ assert(outlines[1].shown and outlines[1].red and outlines[2].green,'restricted retry lost reminders')
+ event('UNIT_AURA','target',{addedAuras={{spellId=14325,sourceUnit='party1',expirationTime=t+30}}}); pending()
+ assert(outlines[1].shown and outlines[1].green,'teammate Mark should leave Sting reminder')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','pullSting',25295); pending()
+ assert(not outlines[1].shown,'Sting did not clear last reminder')
+ UnitGUID=function() return 'different-mob' end
+ event('PLAYER_TARGET_CHANGED'); pending()
+ assert(unknownTarget(),'opening reminders leaked to a new target')
+ InCombatLockdown,C_Secrets.ShouldAurasBeSecret,UnitGUID=lockdown,secrets,guid
+ event('PLAYER_TARGET_CHANGED'); event('PLAYER_REGEN_ENABLED'); pending()
+end
 -- Trueshot must return after cancellation, including during restricted scans.
 local buff
 for _,frame in ipairs(frames) do
@@ -663,4 +892,80 @@ real=false
 gcd=0
 event('SPELL_UPDATE_COOLDOWN'); pending()
 assert(burst.shown and trap.shown,'badges did not return after cooldown')
+-- Start with fresh addon locals, as on /reload. No second target or spell
+-- change event should be needed to start the first Sting countdown.
+do
+ local combat,ready
+ function InCombatLockdown() return combat end
+ function UnitGUID() return 'first-mob' end
+ C_Secrets.ShouldAurasBeSecret=function() return combat end
+ C_UnitAuras.GetAuraDataByIndex=noop
+ C_SpellBook={IsSpellKnown=function(id) return ready and (id==14287 or id==1978) end}
+ for _,mode in ipairs({'combat','world','cast','opener'}) do
+  local locked=mode=='combat'
+  combat,ready=locked,false
+  target=true
+  ForeverNextShotDB={}
+  local first=#frames+1
+  LibStub=nil
+  loadAddon()
+  f=ForeverNextShotFrame
+  event('PLAYER_LOGIN'); pending()
+  ready=mode=='world'
+  event('PLAYER_ENTERING_WORLD',false,true); pending()
+  event('PLAYER_TARGET_CHANGED'); pending()
+  if ready then assert(diagnostic(3)[3]=='learned','late spellbook missed first target') end
+  combat=mode~='opener'
+  event('UNIT_SPELLCAST_SENT','player','SECRET','first',1978)
+  if mode=='opener' then event('SPELLS_CHANGED') end
+  event('UNIT_SPELLCAST_SUCCEEDED','player','first','SECRET'); pending()
+  assert(diagnostic(3)[5]=='15.0s','first Sting lost on reload')
+  local timer
+  for i=first,#frames do
+   local row=frames[i]
+   if row.shown and row.slots and row.slots[2] and row.slots[2].text.textValue=='15 s' then
+    timer=row.slots[2]
+   end
+  end
+  assert(f.shown and timer and timer.shown,'first Sting not visible after reload')
+  if mode=='opener' then
+   combat=true
+   event('PLAYER_REGEN_DISABLED'); pending()
+   assert(f.shown and timer.shown and diagnostic(3)[3]=='learned','lost Sting on combat entry')
+  end
+  t=t+1
+  combat,ready=false,true
+  event('PLAYER_REGEN_ENABLED'); pending()
+  assert(diagnostic(3)[5]=='14.0s','deferred spellbook scan lost pending Sting')
+  if mode=='world' then
+   -- Begin with a green reminder and hold the queued HUD update after
+   -- success. The current target's timer and glow must still agree.
+   t=t+16
+   event('UNIT_AURA','target',{isFullUpdate=true}); pending()
+   combat=true
+   event('PLAYER_REGEN_DISABLED')
+   event('UNIT_SPELLCAST_SUCCEEDED','player','mark',14325)
+   t=t+2.6
+   event('UNIT_SPELLCAST_SUCCEEDED','player','sting',1978)
+   local castHUD=diagnostic(1)
+   assert(timer.shown and timer.text.textValue=='15 s' and castHUD[#castHUD]=='off',
+    'cast recorded while timer hidden and green glow still on')
+   t=t+4
+   f.scripts.OnUpdate(f,4)
+   local hud=diagnostic(1)
+   assert(diagnostic(2)[5]=='113.4s' and diagnostic(3)[5]=='11.0s','restricted target estimates')
+   assert(hud[#hud-2]=='11 s' and hud[#hud]=='off','Sting HUD disagrees with estimate')
+   pending()
+   assert(timer.shown and timer.text.textValue=='11 s','late HUD update erased Sting')
+   t=t+11.1
+   f.scripts.OnUpdate(f,11.1)
+   local expired=diagnostic(1)
+   assert(not timer.shown and expired[#expired]=='on','fallback did not restore the expired Sting reminder')
+   event('PLAYER_TARGET_CHANGED')
+   f.scripts.OnUpdate(f,.01)
+   assert(not f.scripts.OnUpdate,'old target reminder callback survived target switch')
+   pending()
+  end
+ end
+end
 print('Forever Next Shot smoke tests passed')

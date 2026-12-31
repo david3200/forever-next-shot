@@ -77,6 +77,14 @@ local registry={
  freezing={1499,14310,14311}, frost={13809},
  explosive={13813,14316,14317}, immolation={13795,14302,14303,14304,14305},
 }
+-- Casts and aura events can arrive before the first safe spellbook scan.
+function work.indexRanks()
+ wipe(byID)
+ for key,ranks in pairs(registry) do
+  for _,id in ipairs(ranks) do byID[id]=key end
+ end
+end
+work.indexRanks()
 local localized={}
 local function family(id,name)
  return (id and byID[id]) or (name and localized[name])
@@ -192,6 +200,7 @@ function work.selectProfile()
  -- Both or neither learned: retain the last live profile.
 end
 local pendingResolve=false
+work.castRanks={}
 local traps={}
 local function resolve()
  if InCombatLockdown() then pendingResolve=true; return end
@@ -199,10 +208,10 @@ local function resolve()
  if not book then return end
  local bank=Enum.SpellBookSpellBank.Player
  local learned,excluded,selected={},{},{}
- byID,localized={},{}
+ work.indexRanks()
+ localized={}
  for key,ranks in pairs(registry) do
   for _,id in ipairs(ranks) do
-   byID[id]=key
    local name=read(C_Spell.GetSpellName,id)
    if name and name~='' then localized[name]=key end
   end
@@ -237,8 +246,15 @@ local function resolve()
   end
  end
  for k,s in pairs(spells) do
-  s.id=selected[k] or s[2]
-  s.known=selected[k]~=nil
+  -- A partial startup scan can run between the opening shot and combat.
+  -- Keep a proven rank until the book catches up or explicitly excludes it.
+  local cast=work.castRanks[k]
+  if cast and (selected[k] or excluded[cast.id] or cast.expires<=now()) then
+   work.castRanks[k],cast=nil,nil
+  end
+  local rank=selected[k] or (cast and cast.id)
+  s.id=rank or s[2]
+  s.known=rank~=nil
  end
  wipe(work.auras)
  if C_Spell.EnableSpellRangeCheck then
@@ -312,21 +328,42 @@ local function shotDelay(k,rangePreview)
  return delay
 end
 local stingStatus='not scanned'
+-- Indexed scans and event deltas must reconcile the same application.
+work.observation=0
+function work.observe(r,k,a)
+ local time=now()
+ local id=public(a.auraInstanceID) and a.auraInstanceID or nil
+ local expiry=a.expirationTime
+ local timed=public(expiry) and type(expiry)=='number' and expiry>0
+ if timed and expiry<=time then return false end
+ local previousID=r[k..'Instance']
+ local replacement=id and previousID and id~=previousID
+ -- A refresh can land after SUCCEEDED. Ignore the pre-impact snapshot.
+ if (r[k..'Pending'] or 0)>time and not replacement and r[k..'Previous']
+    and (not timed or expiry==r[k..'Previous']) then return false end
+ if (id and id~=previousID) or not r[k] or (timed and expiry~=r[k]) then
+  work.observation=work.observation+1
+  r[k..'Serial'],r[k..'Observed']=work.observation,time
+ end
+ if timed then r[k]=expiry
+ elseif replacement or not r[k] then r[k]=time+spells[k][3] end
+ if id then r[k..'Instance']=id end
+ r[k..'Pending'],r[k..'Previous'],r[k..'Removed']=nil,nil,nil
+ return true,not timed
+end
+function work.ownSting(a)
+ if public(a.sourceUnit) and a.sourceUnit then return a.sourceUnit=='player' end
+ return public(a.isFromPlayerOrPlayerPet) and a.isFromPlayerOrPlayerPet==true
+end
 function work.rememberAura(a)
  if not public(a) or not a then return end
  local k=family(public(a.spellId) and a.spellId,public(a.name) and a.name)
  if k~='mark' and k~='sting' then return end
- if k=='sting' and (not public(a.sourceUnit) or a.sourceUnit~='player') then return end
+ if k=='sting' and not work.ownSting(a) then return end
  local key=targetKey()
  local record=targets[key] or {}
  targets[key]=record
- local expiry=a.expirationTime
- local timed=public(expiry) and type(expiry)=='number' and expiry>0
- if timed and expiry<=now() then return end
- record[k]=timed and expiry or now()+spells[k][3]
- record[k..'Observed']=now()
- record[k..'Instance']=public(a.auraInstanceID) and a.auraInstanceID or nil
- record[k..'Pending']=nil
+ work.observe(record,k,a)
 end
 local function applyDebuffs(info)
  if not public(info) or type(info)~='table' then return end
@@ -337,9 +374,17 @@ local function applyDebuffs(info)
   for _,a in ipairs(added) do work.rememberAura(a) end
  end
  local changed=info.updatedAuraInstanceIDs
- if public(changed) and type(changed)=='table' and work.canScan() and C_UnitAuras and C_UnitAuras.GetAuraDataByAuraInstanceID then
+ if public(changed) and type(changed)=='table' then
+  local record=targets[targetKey()]
+  local lookup=work.canScan() and C_UnitAuras and C_UnitAuras.GetAuraDataByAuraInstanceID
   for _,id in ipairs(changed) do
-   if public(id) then work.rememberAura(C_UnitAuras.GetAuraDataByAuraInstanceID('target',id)) end
+   if public(id) then
+    if lookup then work.rememberAura(lookup('target',id))
+    elseif record and record.stingInstance==id and record.stingPrevious and record.stingPrevious<=now() then
+     -- The same instance was updated after its original expiration.
+     record.stingPrevious=nil
+    end
+   end
   end
  end
  local removed=info.removedAuraInstanceIDs
@@ -348,10 +393,16 @@ local function applyDebuffs(info)
  if not record then return end
  for _,id in ipairs(removed) do
   if public(id) then
-   if id==record.stingInstance then
-    record.sting,record.stingInstance,record.stingPending=nil,nil,nil
+   for _,k in ipairs({'mark','sting'}) do
+    if k=='sting' and id==record.stingInstance and (record.stingPending or 0)>now()
+       and record.stingPrevious and record.stingPrevious<=now() then
+     -- The old Sting expired before the replacement projectile landed.
+     record.stingInstance,record.stingPrevious=nil,nil
+    elseif id==record[k..'Instance'] then
+     record[k],record[k..'Instance'],record[k..'Pending']=nil,nil,nil
+     record[k..'Previous'],record[k..'Removed']=nil,now()
+    end
    end
-   if id==record.markInstance then record.mark,record.markInstance,record.markPending=nil,nil,nil end
   end
  end
 end
@@ -395,6 +446,7 @@ local function scanTargetAura(k)
   -- unfiltered fallback only when the source explicitly identifies us.
   for pass=1,sting and 2 or 1 do
    local playerFilter=sting and pass==1
+   complete=false
    for i=1,40 do
     local a=C_UnitAuras.GetAuraDataByIndex('target',i,playerFilter and 'HARMFUL|PLAYER' or 'HARMFUL')
     if not public(a) then
@@ -406,28 +458,14 @@ local function scanTargetAura(k)
      local named=public(a.name) and type(a.name)=='string'
      local identified=public(a.spellId) and type(a.spellId)=='number'
      if not named and not identified then readable=false end
-     local own=not sting or playerFilter or (public(a.sourceUnit) and a.sourceUnit=='player')
-     if own and family(identified and a.spellId,named and a.name)==k then
-      -- A readable match confirms presence even without a timer.
-      local expiry=a.expirationTime
-      local timed=public(expiry) and type(expiry)=='number' and expiry>0
-      if not timed or expiry>time then
-       -- Repeated scans of the same aura aren't new applications.
-       if (timed and expiry~=t[k]) or (public(a.auraInstanceID) and a.auraInstanceID~=t[k..'Instance']) then
-        t[k..'Observed']=time
-       end
-       if timed then t[k]=expiry
-       elseif not t[k] then t[k]=time+s[3] end
-       if not sting then
-        t.markPending=nil
-        if public(a.auraInstanceID) then t.markInstance=a.auraInstanceID end
-       end
-       if sting then
-        t.stingPending=nil
-        if public(a.auraInstanceID) then t.stingInstance=a.auraInstanceID end
-        stingStatus=timed and 'active (confirmed)' or 'active (expiration hidden)'
-       end
-       return true,t[k],not timed,public(a.auraInstanceID) and a.auraInstanceID
+     local own=not sting or playerFilter or work.ownSting(a)
+     local match=family(identified and a.spellId,named and a.name)==k
+     if match and not own and (not public(a.sourceUnit) or not a.sourceUnit) then readable=false end
+     if own and match then
+      local accepted,estimated=work.observe(t,k,a)
+      if accepted then
+       if sting then stingStatus=estimated and 'active (expiration hidden)' or 'active (confirmed)' end
+       return true,t[k],estimated,t[k..'Instance']
       end
      end
     end
@@ -443,24 +481,28 @@ local function scanTargetAura(k)
   t[k..'Instance'],t[k..'Pending'],t[k..'Observed']=nil,nil,nil
  end
  local active=(t[k] or 0)>time
+ -- Combat entry can block the next scan without changing the target.
+ -- Preserve a readable absence only for this uninterrupted selection.
+ if complete and not active then t[k..'MissingEpoch']=epoch end
+ local unknown=not active and t[k..'MissingEpoch']~=epoch and not t[k] and not t[k..'Removed']
  if sting then
   if active then stingStatus=pending and 'waiting for impact' or 'active (estimated)'
-  elseif complete and not InCombatLockdown() then stingStatus='missing'
+  elseif not unknown then stingStatus='missing'
   else stingStatus='unconfirmed (no active timer)' end
  end
- return active,t[k],true
+ return active,t[k],true,active and not pending and t[k..'Instance'] or nil,unknown
 end
 local function aura(k)
  local cached=work.auras[k]
  -- A retarget can precede readable aura data. Retry uncertain combat
  -- results even when no further UNIT_AURA arrives during a kite.
  if not cached or (cached.refresh and cached.refresh<=now()) or (not cached.active and now()-cached.checked>=.5) then
-  local active,expiry,estimated,instance=scanTargetAura(k)
+  local active,expiry,estimated,instance,unknown=scanTargetAura(k)
   local record=targets[targetKey()]
   local pending=record and record[k..'Pending'] and work.canScan() and record[k..'Pending']
-  cached={active=active,expiry=expiry,estimated=estimated,instance=instance,checked=now()}
+  cached={unknown=unknown,active=active,expiry=expiry,estimated=estimated,instance=instance,checked=now()}
   if active and expiry and expiry>now() then cached.refresh=expiry end
-  if estimated and InCombatLockdown() then
+  if estimated and (InCombatLockdown() or (not work.canScan() and now()<(work.targetRetryUntil or 0))) then
    local delay=now()<(work.targetRetryUntil or 0) and .5 or 2
    cached.refresh=math.min(cached.refresh or math.huge,now()+delay)
   end
@@ -533,7 +575,32 @@ local function cooldownOverlay(parent,icon)
  end
  return paint,timer
 end
-local function cornerBadge(anchor,r,g,b)
+-- Use the same one-unit gold edge for corner badges and timer portraits.
+function work.smallIcon(frame,size)
+ local rim=frame:CreateTexture(nil,'BACKGROUND')
+ if size then
+  rim:SetSize(size,size)
+  rim:SetPoint('CENTER',frame,'CENTER')
+ else
+  rim:SetAllPoints()
+ end
+ rim:SetColorTexture(1,.79,.24,1)
+ local icon=frame:CreateTexture(nil,'ARTWORK')
+ icon:SetPoint('TOPLEFT',rim,'TOPLEFT',1,-1)
+ icon:SetPoint('BOTTOMRIGHT',rim,'BOTTOMRIGHT',-1,1)
+ icon:SetTexCoord(.07,.93,.07,.93)
+ shapeTexture(frame,rim)
+ shapeTexture(frame,icon)
+ return icon
+end
+function work.badgeGap(size)
+ return math.ceil(4+6*math.max(1,size/48))
+end
+function work.timerGap(size,scale)
+ -- The 22-unit icon is centered in a 37-unit row. Align its visible edge.
+ return math.max(db.labels and 19 or 0,work.badgeGap(size))-(37-22)*scale/2
+end
+local function cornerBadge(anchor)
  local frame=CreateFrame('Frame',nil,F)
  local right=anchor=='TOPRIGHT' or anchor=='BOTTOMRIGHT'
  local edge=anchor:gsub('RIGHT','LEFT')
@@ -542,7 +609,7 @@ local function cornerBadge(anchor,r,g,b)
   local width=F:GetHeight()
   local size=math.max(12,math.floor(width*.36+.5))
   -- Clear the outermost glow layer by two UI units.
-  local gap=math.ceil(4+6*math.max(1,width/48))
+  local gap=work.badgeGap(width)
   frame:SetSize(size,size)
   frame:ClearAllPoints()
   frame:SetPoint(edge,F,anchor,right and gap or -gap,0)
@@ -551,27 +618,10 @@ local function cornerBadge(anchor,r,g,b)
  layout()
  frame:EnableMouse(false)
  frame:Hide()
- local rim=frame:CreateTexture(nil,'BACKGROUND')
- rim:SetAllPoints()
- rim:SetColorTexture(r,g,b,1)
- local icon=frame:CreateTexture(nil,'ARTWORK')
- icon:SetPoint('TOPLEFT',1,-1)
- icon:SetPoint('BOTTOMRIGHT',-1,1)
- icon:SetTexCoord(.07,.93,.07,.93)
- shapeTexture(frame,rim)
- shapeTexture(frame,icon)
- return frame,icon
+ return frame,work.smallIcon(frame)
 end
-local badge,badgeIcon=cornerBadge('TOPRIGHT',1,.79,.24)
-local buffBadge,buffIcon=cornerBadge('TOPLEFT',1,1,1)
--- Fade outward behind the buff rim without pulsing.
-for inset,alpha in ipairs({.95,.72,.48,.32,.2,.12,.06,.03}) do
- local halo=buffBadge:CreateTexture(nil,'BACKGROUND',nil,-1)
- halo:SetPoint('TOPLEFT',-inset,inset)
- halo:SetPoint('BOTTOMRIGHT',inset,-inset)
- halo:SetColorTexture(.1,.85,1,alpha)
- shapeTexture(buffBadge,halo)
-end
+local badge,badgeIcon=cornerBadge('TOPRIGHT')
+local buffBadge,buffIcon=cornerBadge('TOPLEFT')
 local function updateBuffBadge()
  local id
  if trueshotID or aspectID then
@@ -682,7 +732,9 @@ local lastRed,lastGreen,lastWidth
 local function glow(red,green)
  local width=F:GetHeight()
  local dual=F:GetWidth()>width
- if red==lastRed and green==lastGreen and width==lastWidth then return end
+ if red==lastRed and green==lastGreen and width==lastWidth
+    and work.glowRound==db.roundIcons and work.glowWidth==F:GetWidth() then return end
+ work.glowRound,work.glowWidth=db.roundIcons,F:GetWidth()
  lastRed,lastGreen,lastWidth=red,green,width
  local round=db.roundIcons
  local radius=width/2
@@ -777,11 +829,11 @@ local function syncMini()
 end
 local tiles={mm={'arcane','aimed'},bm={'hawk','aimed'}}
 -- Both profiles use the same pair of independently timed tiles.
-function work.addPool(slot,mask)
+function work.addPool(slot)
  local pool=slot:CreateTexture(nil,'ARTWORK',nil,1)
  pool:SetTexture('Interface/AddOns/ForeverNextShot/ManaPool')
  pool:SetAllPoints(slot.icon)
- if mask then pool:AddMaskTexture(mask) else shapeTexture(slot,pool) end
+ shapeTexture(slot,pool)
  pool:Hide()
  slot.pool=pool
 end
@@ -938,46 +990,49 @@ local function activeHawks()
  if t<nextScan then work.wake(nextScan); return liveHawks end
  nextScan=math.huge
  wipe(hawkTimes)
- local estimated=(olderHawk>t and 1 or 0)+(newerHawk>t and 1 or 0)
- local found,complete=0,true
- local earliest,timed=nil,0
+ local found,timed=0,0
  if GetTotemInfo then
   for slot=1,MAX_TOTEMS or 4 do
    local active,name,start,duration,_,_,id=GetTotemInfo(slot)
-   if not public(active) or active==nil then
-    complete=false
-   elseif active then
-    local named=public(name) and type(name)=='string' and name~=''
-    local knownID=public(id) and type(id)=='number' and id>0
-    if family(knownID and id,named and name)=='hawk' then
-     if public(start) and public(duration) and type(start)=='number' and type(duration)=='number' then
-      local expiry=start+duration
-      if expiry>t then
-       found,timed=found+1,timed+1
-       if found<=2 then hawkTimes[found],hawkTimes[found+2]=expiry,duration end
-       earliest=math.min(earliest or expiry,expiry)
-      end
-     else found=found+1 end
-    elseif not named and not knownID then complete=false end
+   if public(active) and active and family(public(id) and id,public(name) and name)=='hawk' then
+    if public(start) and public(duration) and type(start)=='number' and type(duration)=='number' and duration>0 then
+     local expiry=start+duration
+     if expiry>t then
+      found,timed=found+1,timed+1
+      hawkTimes[timed],hawkTimes[timed+2]=expiry,duration
+     end
+    else found=found+1 end
+    if found==2 then break end
    end
   end
- else complete=false end
- -- Let a new summon reach the native row before trusting a smaller count.
- if found>=2 or (complete and t-castAt>.5 and (found>0 or hawkSource=='Blizzard')) then
-  liveHawks,hawkSource=math.min(found,2),'Blizzard'
- else
-  liveHawks,hawkSource=math.max(found,estimated),'estimated'
  end
- firstExpiry=nil
- if liveHawks>=2 then
-  if timed>=2 then firstExpiry=earliest
-  elseif estimated>=2 then firstExpiry=math.min(earliest or olderHawk,olderHawk) end
- end
- if earliest then nextScan=earliest end
- if hawkSource=='estimated' then
-  for _,expiry in ipairs({olderHawk,newerHawk,castAt+.51}) do
-   if expiry>t then nextScan=math.min(nextScan,expiry) end
+ -- Compact readable times first. A missing or untimed slot can still
+ -- correspond to a successful summon, even after the first native update.
+ local count=timed
+ if timed==0 then
+  if olderHawk>t then count=1; hawkTimes[1],hawkTimes[3]=olderHawk,18 end
+  if newerHawk>t then count=count+1; hawkTimes[count],hawkTimes[count+2]=newerHawk,18 end
+ elseif timed==1 and newerHawk>t then
+  local native=hawkTimes[1]
+  local other
+  if olderHawk>t then
+   other=math.abs(native-olderHawk)<math.abs(native-newerHawk) and newerHawk or olderHawk
+  elseif native<newerHawk-2 then
+   -- A Hawk already active at reload can predate our first recorded cast.
+   other=newerHawk
   end
+  if other then count=2; hawkTimes[2],hawkTimes[4]=other,18 end
+ end
+ if count==2 and hawkTimes[1]>hawkTimes[2] then
+  hawkTimes[1],hawkTimes[2]=hawkTimes[2],hawkTimes[1]
+  hawkTimes[3],hawkTimes[4]=hawkTimes[4],hawkTimes[3]
+ end
+ liveHawks=math.max(count,found)
+ hawkSource=timed==liveHawks and timed>0 and 'Blizzard' or 'estimated'
+ firstExpiry=count==2 and hawkTimes[1] or nil
+ nextScan=hawkTimes[1] or math.huge
+ if liveHawks>timed then
+  nextScan=math.min(nextScan,t<castAt+.5 and castAt+.51 or t+1)
  end
  if nextScan<math.huge then work.wake(nextScan) end
  return liveHawks
@@ -1023,7 +1078,7 @@ local function showTiles(preview)
  F:Show()
  return true
 end
-local trapBadge,trapIcon=cornerBadge('BOTTOMRIGHT',1,.58,.18)
+local trapBadge,trapIcon=cornerBadge('BOTTOMRIGHT')
 local trapSlot=0
 local function updateTrapBadge()
  if enabled('traps') then
@@ -1085,7 +1140,6 @@ local function previewBadges()
  sample(trapBadge,trapIcon,samples.traps,'Interface/Icons/Spell_Frost_FreezingBreath')
  glow(enabled('mark'),enabled('sting'))
 end
--- The preview and debuff timers share the native Hawk portrait styling.
 local function portraitRow(parent,single)
  local row=CreateFrame('Frame',nil,parent)
  row:SetSize(single and 31 or 68,37)
@@ -1097,22 +1151,12 @@ local function portraitRow(parent,single)
   slot:SetSize(31,37)
   slot:SetPoint('CENTER',row,'CENTER',single and 0 or (i-1.5)*31,0)
   slot:EnableMouse(false)
-  local icon=slot:CreateTexture(nil,'ARTWORK')
-  icon:SetSize(22,22)
-  icon:SetPoint('CENTER')
-  local mask=slot:CreateMaskTexture()
-  mask:SetAtlas('CircleMask')
-  mask:SetAllPoints(icon)
-  icon:AddMaskTexture(mask)
-  local rim=slot:CreateTexture(nil,'OVERLAY')
-  rim:SetAtlas('UI-HUD-UnitFrame-TotemFrame')
-  rim:SetSize(30,30)
-  rim:SetPoint('CENTER',icon,'CENTER',1,-1.5)
+  local icon=work.smallIcon(slot,22)
   local text=slot:CreateFontString(nil,'OVERLAY','GameFontHighlightSmall')
   text:SetPoint('TOP',slot,'BOTTOM',0,5)
   text:SetShadowOffset(1,-1)
   slot.icon,slot.text=icon,text
-  if single then work.addPool(slot,mask) end
+  if single then work.addPool(slot) end
   row.slots[i]=slot
  end
  return row
@@ -1139,7 +1183,7 @@ local function paintSniper(preview)
  end
  local size=F:GetHeight()
  local scale=math.min(1,math.max(.65,size/60))
- local gap=math.max(db.labels and 19 or 0,math.ceil(5+6*math.max(1,size/48)))
+ local gap=work.timerGap(size,scale)
  local paired=leftTile:IsShown() and rightTile:IsShown()
  local offset=not paired and enabled('debuffTimers') and (leftTile:IsShown() or rightTile:IsShown()) and -32*scale or 0
  sniperRow:SetScale(scale)
@@ -1174,7 +1218,6 @@ local function paintDebuff(slot,k,active,expires,estimated)
  if remaining>0 then
   if remaining>=60 then value=string.format('%d:%02d',math.floor(remaining/60),remaining%60)
   else value=remaining..' s' end
-  if estimated then value='~'..value end
  end
  slot.icon:SetTexture(read(C_Spell.GetSpellTexture,spells[k].id) or 134400)
  -- Route restricted aura durations straight into a native countdown widget.
@@ -1208,13 +1251,16 @@ local function paintDebuff(slot,k,active,expires,estimated)
 end
 local function positionDebuffs()
  local singleMM=work.profile()=='mm' and leftTile:IsShown() and not rightTile:IsShown()
- if not enabled('debuffTimers') or not (rightTile:IsShown() or singleMM) then
+ local loading=not leftTile:IsShown() and not rightTile:IsShown()
+  and (pendingResolve or (work.castRanks.sting and work.castRanks.sting.expires>now())
+       or (work.castRanks.mark and work.castRanks.mark.expires>now()))
+ if not enabled('debuffTimers') or not (rightTile:IsShown() or singleMM or loading) then
   debuffs:Hide()
   return false
  end
  local size=F:GetHeight()
  local scale=math.min(1,math.max(.65,size/60))
- local gap=math.max(db.labels and 19 or 0,math.ceil(5+6*math.max(1,size/48)))
+ local gap=work.timerGap(size,scale)
  local offset=0
  if work.profile()=='mm' and sniperRow:IsShown() then
   offset=leftTile:IsShown() and rightTile:IsShown() and math.max(0,51*scale-size-4) or 19*scale
@@ -1240,20 +1286,24 @@ end
 local function logDebuffs(mark,sting)
  if not InCombatLockdown() then return end
  local record=targets[currentGUID or epoch]
- local range=read(C_Spell.IsSpellInRange,spells.sting.id,'target')
+ local ok,range=pcall(read,C_Spell.IsSpellInRange,spells.sting.id,'target')
+ if not ok then range=nil end
  local scan=work.canScan()
  local m=mark and work.auras.mark
  local s=sting and work.auras.sting
  local last=work.lastSnapshot
  if last and last.epoch==epoch and last.record==record and last.range==range and last.scan==scan
   and last.mark==(m and m.active) and last.sting==(s and s.active)
+  and last.mu==(m and m.unknown) and last.su==(s and s.unknown)
   and last.me==(m and m.estimated) and last.se==(s and s.estimated)
   and last.mt==(m and m.expiry) and last.st==(s and s.expiry) then return end
  work.lastSnapshot={epoch=epoch,record=record,range=range,scan=scan,
   mark=m and m.active,sting=s and s.active,me=m and m.estimated,se=s and s.estimated,
+  mu=m and m.unknown,su=s and s.unknown,
   mt=m and m.expiry,st=s and s.expiry}
  local function status(a)
   if not a then return 'off' end
+  if a.unknown then return 'unknown' end
   if not a.active then return 'missing' end
   return (a.estimated and '~' or '=')..math.ceil(math.max(0,(a.expiry or now())-now()))
  end
@@ -1272,9 +1322,34 @@ local function targetReminders()
  if showTimers then paintDebuff(debuffs.slots[1],'mark',mark and marked,expires,estimated) end
  local stung
  if sting then stung,expires,estimated=aura('sting') end
- logDebuffs(mark,sting)
  if showTimers then paintDebuff(debuffs.slots[2],'sting',sting and stung,expires,estimated) end
- return mark and not marked,sting and not stung
+ work.lastReminderPaint=now()
+ return mark and not marked and not work.auras.mark.unknown,sting and not stung and not work.auras.sting.unknown
+end
+-- Only watch the current pull. The normal HUD timer handles each second;
+-- redraw the reminders independently if a full HUD refresh stalls.
+function work.checkReminders(self)
+ local time=now()
+ if work.watchEpoch~=epoch or (editing and not InCombatLockdown()) then
+  self:SetScript('OnUpdate',nil)
+  return
+ end
+ if time<(work.lastReminderPaint or 0)+1.1 and time<work.watchUntil then return end
+ if time>=work.watchUntil then self:SetScript('OnUpdate',nil) end
+ glow(targetReminders())
+end
+function work.paintCast(k,record)
+ if not F:IsShown() or not enabled(k) or (editing and not InCombatLockdown()) then return end
+ local expiry=record[k]
+ if not expiry or expiry<=now() then return end
+ -- The cast record and both visual indicators must change in the same event.
+ work.watchEpoch=epoch
+ work.watchUntil=math.max(record.sting or 0,record.mark or 0)
+ F:SetScript('OnUpdate',work.checkReminders)
+ if k=='sting' then glow(lastRed,false) else glow(false,lastGreen) end
+ if positionDebuffs() then
+  paintDebuff(debuffs.slots[k=='sting' and 2 or 1],k,true,expiry,true)
+ end
 end
 local function paintHawks(preview)
  if work.profile()~='bm' or not enabled('hawkCount') or not leftTile:IsVisible() then
@@ -1285,7 +1360,7 @@ local function paintHawks(preview)
  if n==0 then hawkRow:Hide(); return end
  local size=F:GetHeight()
  local scale=math.min(1,math.max(.65,size/60))
- local gap=math.max(db.labels and 19 or 0,math.ceil(5+6*math.max(1,size/48)))
+ local gap=work.timerGap(size,scale)
  if hawkRow.scale~=scale or hawkRow.gap~=gap then
   hawkRow:SetScale(scale)
   hawkRow:ClearAllPoints()
@@ -1295,13 +1370,8 @@ local function paintHawks(preview)
  local t=now()
  for i,slot in ipairs(hawkRow.slots) do
   local expires,length=hawkTimes[i],hawkTimes[i+2]
-  local estimate=false
-  if preview then expires=t+(i==1 and 4 or 10)
-  elseif not expires and hawkSource=='estimated' then
-   expires,length,estimate=(i==n and newerHawk or olderHawk),18,true
-   if hawkTimes[1] and math.abs(expires-hawkTimes[1])<.5 then expires=olderHawk end
-  end
-  paintDebuff(slot,'hawk',i<=n,expires,estimate)
+  if preview then expires=t+(i==1 and 4 or 10) end
+  paintDebuff(slot,'hawk',i<=n,expires,false)
   if i<=n and not preview and expires and expires>t and length and length>0 then
    if slot.expiry~=expires or slot.length~=length then
     slot.swipe:SetCooldown(expires-length,length)
@@ -1313,8 +1383,13 @@ local function paintHawks(preview)
    slot.expiry=nil
   end
  end
+ work.hawkCheck=not preview and math.min(nextScan,t+1.05) or nil
  hawkRow:Show()
 end
+-- Keep the visible row ticking if the full HUD refresh is delayed.
+hawkRow:SetScript('OnUpdate',function()
+ if work.hawkCheck and now()>=work.hawkCheck then paintHawks(false) end
+end)
 local function previewIcon()
  local pair=showTiles(true)
  paintSniper(true)
@@ -1358,11 +1433,13 @@ local function updateDisplay()
  local sniperVisible=paintSniper(false)
  local needsBuff=updateBuffBadge()
  local red,green=targetReminders()
+ glow(red,green)
+ logDebuffs(enabled('mark') and spells.mark.known,enabled('sting') and spells.sting.known)
  updateBadge()
  local trapReady=updateTrapBadge()
- glow(red,green)
  if hasTiles then return end
- if trapReady or sniperVisible or needsBuff or red or green then
+ local timerVisible=debuffs:IsShown() and (debuffs.slots[1]:IsShown() or debuffs.slots[2]:IsShown())
+ if trapReady or sniperVisible or needsBuff or red or green or timerVisible then
   border:SetAlpha(.25)
   F:Show()
  else F:Hide() end
@@ -1406,11 +1483,12 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   for guid,request in pairs(work.sent) do
    if time-request.time>30 then work.sent[guid]=nil end
   end
-  if public(id) and id and public(sentID) and sentID then
-   local request={id=sentID,epoch=epoch,time=time}
+  if public(id) and id then
+   if not public(sentID) then sentID=nil end
+   local request={id=sentID,epoch=epoch,time=time,serial=work.observation}
    work.sent[id]=request
    local spell=byID[sentID]
-   if spell=='sting' or spell=='mark' then
+   if not spell or spell=='sting' or spell=='mark' then
     request.target=targetKey()
    end
   end
@@ -1424,7 +1502,10 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
    wipe(work.auras)
   else buffsScanned=false; wipe(work.auras) end
  elseif event=='PLAYER_REGEN_ENABLED' or event=='PLAYER_REGEN_DISABLED' or event=='PLAYER_ENTERING_WORLD' then
-  if event=='PLAYER_REGEN_ENABLED' then work.logChange('combat ended') end
+  if event=='PLAYER_REGEN_ENABLED' then
+   work.targetRetryUntil=now()+3
+   work.logChange('combat ended')
+  end
   work.lastSnapshot=nil
   buffsScanned=false
   nextScan=0
@@ -1441,7 +1522,7 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   end
   syncMini()
  elseif not db then return
- elseif event=='SPELLS_CHANGED' or event=='PLAYER_TALENT_UPDATE' then
+ elseif event=='SPELLS_CHANGED' or event=='PLAYER_TALENT_UPDATE' or event=='PLAYER_ENTERING_WORLD' then
   pendingResolve=true
  elseif event=='PLAYER_DEAD' then clearHawks()
  elseif event=='PLAYER_TOTEM_UPDATE' then
@@ -1456,7 +1537,9 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   -- while a debuff or in-flight Sting can still matter on a return visit.
   local time=now()
   for key,record in pairs(targets) do
-   if key==epoch or math.max(record.mark or 0,record.sting or 0,record.stingPending or 0)<=time then
+   -- Keep recent dispels long enough to reject a delayed cast success.
+   local removed=math.max(record.markRemoved or 0,record.stingRemoved or 0)
+   if key==epoch or (math.max(record.mark or 0,record.sting or 0)<=time and removed+2<=time) then
     targets[key]=nil
    end
   end
@@ -1467,10 +1550,11 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
  elseif event=='UNIT_SPELLCAST_SUCCEEDED' then
   local sent=public(cast) and work.sent[cast]
   if sent then work.sent[cast]=nil end
+  work.castSource=public(id) and id and id~=0 and 'success' or (sent and sent.id and 'sent' or 'hidden')
   if not public(id) or not id or id==0 then id=sent and sent.id or nil end
   if not id then
    work.lastCast='unidentified'
-   if InCombatLockdown() then work.logChange('unidentified cast') end
+   work.logChange('unidentified cast')
    wipe(work.auras)
    work.queue()
    return
@@ -1482,9 +1566,14 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
   local s=spells[k]
   if s then
    if k=='sting' or k=='mark' then
-    if InCombatLockdown() then
-     work.logChange('cast '..k..(sent and sent.epoch~=epoch and ' after target switch' or ''))
+    work.castRanks[k]={id=id,expires=now()+s[3]}
+    -- A successful cast proves this rank is learned even during lockdown.
+    if not s.known then
+     s.known,s.id=true,id
+     if InCombatLockdown() then pendingResolve=true end
     end
+    work.logChange('cast '..k..(InCombatLockdown() and '' or ' before combat')..
+     (sent and sent.epoch~=epoch and ' after target switch' or ''))
     local key
     if sent and sent.epoch~=epoch then
      -- A late success belongs to the original target. Anonymous keys
@@ -1500,12 +1589,25 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
     -- ID. Without a readable SENT event, allow a short ordering window.
     local record,time=targets[key],now()
     local observed=record[k..'Observed']
-    if not observed or observed<(sent and sent.time or time-.5) or (record[k] or 0)<=time then
+    local recent
+    if sent then recent=(record[k..'Serial'] or 0)>sent.serial
+    else recent=observed and observed>=time-.5 end
+    -- A matching application may already have been dispelled before success.
+    if not (recent and (record[k..'Removed'] or (record[k] or 0)>time)) then
+     record[k..'Previous']=record[k]
      record[k]=time+s[3]
      record[k..'Pending']=time+(k=='sting' and 1.5 or .5)
-     record[k..'Instance'],record[k..'Observed']=nil,nil
+     record[k..'Observed'],record[k..'Removed']=nil,nil
     end
+    if key==(currentGUID or epoch) then work.paintCast(k,record) end
    else
+    if k=='hawk' then
+     hawkNext=false
+     castAt=now()
+     olderHawk,newerHawk=newerHawk,castAt+18
+     nextScan=0
+     if not editing or InCombatLockdown() then paintHawks(false) end
+    end
     -- Use the actual cast rank, including Multi-Shot on the Aimed Shot timer.
     local cd=read(C_Spell.GetSpellCooldown,id)
     local base=read(C_Spell.GetSpellBaseCooldown or GetSpellBaseCooldown,id)
@@ -1517,10 +1619,6 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
     end
     ends[k],durations[k]=start+duration,duration
     if k=='hawk' then
-     hawkNext=false
-     castAt=now()
-     olderHawk,newerHawk= newerHawk,castAt+18
-     nextScan=0
      ends.arcane,durations.arcane=ends.hawk,duration
     elseif k=='arcane' then
      hawkNext=true
@@ -1907,14 +2005,25 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
  end
  if cmd=='debuffs' then
   if not UnitExists('target') then print('FNS: no target'); return end
+  local slot=debuffs.slots[2]
+  local display='hidden'
+  if not enabled('debuffTimers') then display='disabled'
+  elseif not F:IsShown() then display='HUD hidden'
+  elseif not debuffs:IsShown() then display='row hidden'
+  elseif slot:IsShown() then
+   display=slot.native and slot.native:IsShown() and 'native' or read(slot.text.GetText,slot.text) or 'blank'
+  end
   print('FNS 1.36.0 combat',InCombatLockdown(),'last player cast',work.lastCast or 'none',
-   'aura scan',work.canScan() and 'allowed' or 'restricted','target ID',currentGUID and 'known' or 'unknown')
+   'aura scan',work.canScan() and 'allowed' or 'restricted','target ID',currentGUID and 'known' or 'unknown',
+   'cast ID',work.castSource or 'none','book',pendingResolve and 'deferred' or 'scanned',
+   'SS timer',display,'green glow',lastGreen and 'on' or 'off')
   -- Report the existing state even if a subsequent UI refresh fails.
   local record=targets[currentGUID or epoch] or {}
   for _,key in ipairs({'mark','sting'}) do
    local expiry=record[key]
    local cached=work.auras[key]
    local state=expiry and expiry>now() and 'estimated' or 'not detected'
+   if cached and cached.unknown then state='unknown' end
    if cached and cached.active and not cached.estimated then state='confirmed' end
    print(spells[key][1],enabled(key) and 'enabled' or 'disabled',spells[key].known and 'learned' or 'not learned',state,
     expiry and ('%.1fs'):format(math.max(0,expiry-now())) or '')
@@ -1944,13 +2053,21 @@ SLASH_FOREVERNEXTSHOT1='/fns'; SlashCmdList.FOREVERNEXTSHOT=function(msg)
  elseif cmd=='why' then
   print('FNS 1.36.0',work.profile(),table.concat(tiles[work.profile()],' + '))
   if UnitExists('target') then
-   print('Mark',aura('mark') and 'active' or 'missing','Sting',aura('sting') and 'active' or 'missing')
+   local function status(k)
+    return aura(k) and 'active' or work.auras[k].unknown and 'unknown' or 'missing'
+   end
+   print('Mark',status('mark'),'Sting',status('sting'))
   end
   if work.profile()=='bm' then
    print('Summon Hawk',spells.hawk.known and spells.hawk.id or 'not learned')
    nextScan=0
    local n=activeHawks()
    print('Active Hawks',n,hawkSource,'first expiry',firstExpiry and ('%.1fs'):format(firstExpiry-now()) or 'unknown')
+   local function shownTime(slot)
+    if not slot:IsVisible() then return 'hidden' end
+    return read(slot.text.GetText,slot.text) or 'blank'
+   end
+   print('Hawk timers',shownTime(hawkRow.slots[1]),shownTime(hawkRow.slots[2]))
    if hawkNext then print('Arcane used, waiting for next Summon Hawk') end
    print('Blizzard summon row',hawkStatus)
   end
