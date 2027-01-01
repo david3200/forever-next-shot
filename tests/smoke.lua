@@ -28,6 +28,9 @@ function CreateFrame(kind,name,layer,template,level)
  SetCooldownFromDurationObject=function(self,d) native=d end}
  obj.template,obj.parent=template,layer
  if kind=='Cooldown' then
+  if type(layer)=='table' then layer.testSwipe=obj end
+  obj.SetCooldown=function(self,start,length) self.start,self.length=start,length end
+  obj.SetCooldownFromDurationObject=function(self,d) native=d; self.start,self.length=nil,nil end
   obj.SetDrawEdge=function(self,enabled)
    if not enabled then hawkSwipes[#hawkSwipes+1]=self end
   end
@@ -558,11 +561,38 @@ do
  C_Spell.GetSpellCooldown=function() return {isActive=true,isOnGCD=true,startTime=t,duration=1.5} end
  event('SPELL_UPDATE_COOLDOWN'); pending()
  assert(left.timer.textValue=='' and right.timer.textValue=='' and not sniper.shown,'GCD flashed shot numbers')
+ local swipe=left.testSwipe
+ local duration=2250
+ function UnitCastingInfo(unit)
+  assert(unit=='player')
+  return 'shot',nil,nil,t*1000,t*1000+duration
+ end
+ for _,id in ipairs({20904,1310786}) do
+  duration=2250
+  event('UNIT_SPELLCAST_START','player','shot',id); pending()
+  assert(left.icon.texture==id and swipe.shown and swipe.start==t and swipe.length==2.25)
+  assert(not right.testSwipe.length)
+  duration=2750
+  event('UNIT_SPELLCAST_DELAYED','player','shot',id); pending()
+  assert(swipe.length==2.75)
+  event('UNIT_SPELLCAST_INTERRUPTED','player','shot',id); pending()
+  assert(swipe.shown and not swipe.length and left.icon.texture==20904)
+ end
  C_Spell.GetSpellCooldown=noop
  event('SPELL_UPDATE_COOLDOWN'); pending()
  assert(not sniper.shown,'missing data advertised Sniper ready')
  C_Spell.GetSpellCooldown=saved
- event('UNIT_SPELLCAST_SUCCEEDED','player','sniper-cast',1310786)
+ for _,ending in ipairs({'STOP','FAILED','INTERRUPTED'}) do
+  event('UNIT_SPELLCAST_START','player','sniper-cast',1310786); pending()
+  assert(left.icon.texture==1310786 and not sniper.shown)
+  event('UNIT_SPELLCAST_'..ending,'player','sniper-cast',1310786); pending()
+  assert(left.icon.texture==20904 and not sniper.shown)
+ end
+ event('UNIT_SPELLCAST_START','player','sniper-cast',1310786); pending()
+ assert(swipe.shown and swipe.length==2.75)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','sniper-cast',1310786); pending()
+ assert(left.icon.texture==20904 and sniper.shown and not swipe.shown)
+ UnitCastingInfo=nil
  event('UNIT_SPELLCAST_SUCCEEDED','player','multi-cast',25294); pending()
  assert(sniper.shown and slot.text.textValue=='15 s' and left.timer.textValue=='6','stale readiness erased fresh casts')
  C_Spell.GetSpellCooldown=function() return {isActive='SECRET',startTime='SECRET',duration='SECRET'} end

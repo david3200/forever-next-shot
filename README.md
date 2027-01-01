@@ -13,7 +13,9 @@ Forever Next Shot is a Hunter addon for **WoW Forever**. It puts shot cooldowns,
 
 Under **Abilities → Hawk grace period**, choose how much Arcane Shot may delay the next Hawk refresh. The options are **0 s**, **0.5 s**, and **1 s** (default).
 
-**Marksmanship** keeps Arcane Shot on the right. Sniper Shot takes the left tile while Aimed Shot is on cooldown and Sniper is ready. Aimed returns as soon as it’s ready or when both shots are cooling down. The smaller icon below the left tile shows the other shot only while it’s on cooldown. The global cooldown alone never changes priority. If Aimed is hidden, Sniper keeps the left tile.
+**Marksmanship** keeps Arcane Shot on the right. Sniper Shot takes the left tile during its cast, even when Aimed Shot is ready. Outside a cast, Sniper takes the left tile while Aimed Shot is on cooldown and Sniper is ready. Outside a Sniper cast, Aimed returns as soon as it’s ready or when both shots are cooling down. The smaller icon below the left tile shows the other shot only while it’s on cooldown. The global cooldown alone never changes priority. If Aimed is hidden, Sniper keeps the left tile.
+
+While casting Aimed Shot or Sniper Shot, the spinner follows the cast, including any delays. It returns to normal cooldown timing when the cast ends.
 
 ## Cooldowns and buff reminders
 
@@ -116,6 +118,8 @@ For Mark or Sting problems, run `/fns history` after combat and share a screensh
 
 When reporting a problem, include your specialization, what happened, and the output of `/fns why`. For buff or cooldown issues, include `/fns buffs` or `/fns cds` as well.
 
-## Credits
+## License and credits
+
+Forever Next Shot is licensed under the [MIT License](LICENSE). Bundled libraries retain their own licenses.
 
 Forever Next Shot bundles LibStub, CallbackHandler-1.0, LibDataBroker-1.1, and LibDBIcon-1.0. See the [library credits and license information](Libs/README.md).

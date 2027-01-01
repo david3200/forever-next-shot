@@ -17,7 +17,7 @@ local function read(fn,...)
 end
 local function now() return GetTime() end
 local work={auras={},ranges={},unknown={},texts={}}
-work.version='FNS 2.1.1'
+work.version='FNS 2.1.3'
 work.logo='Interface/AddOns/ForeverNextShot/ForeverNextShot'
 function work.wake(at)
  if at and at<math.huge and at>now() and (not work.deadline or at<work.deadline) then work.deadline=at end
@@ -620,7 +620,17 @@ local function cooldownOverlay(parent,icon)
  timer:SetPoint('CENTER')
  timer:SetShadowOffset(1,-1)
  local lastStart,lastLength
- local function paint(k,remaining)
+ local function paint(k,remaining,casting)
+  if casting and UnitCastingInfo then
+   local _,_,_,startMS,endMS=UnitCastingInfo('player')
+   if public(startMS) and public(endMS) and type(startMS)=='number' and type(endMS)=='number'
+      and endMS>startMS and endMS>now()*1000 then
+    swipe:SetCooldown(startMS/1000,(endMS-startMS)/1000)
+    swipe:Show()
+    lastStart,lastLength=nil,nil
+    return
+   end
+  end
   if not k or not remaining or remaining<=0 then
    if swipe:IsShown() then swipe:Clear(); swipe:Hide() end
    lastStart,lastLength=nil,nil
@@ -1259,14 +1269,14 @@ local function paintTile(tile,k,preview)
  elseif not preview and tile.secondaryKey then
   local sniper=cooldown('sniper')
   tile.secondaryDelay=sniper
-  -- Only personal cooldowns change priority. Range and mana stay visible on the icon.
-  if delay>0 and delay<math.huge and not work.gcdOnly.aimed and (sniper==0 or work.gcdOnly.sniper) then
+  -- Keep Sniper visible through the cast even if Aimed becomes ready.
+  if work.castKey=='sniper' or (work.castKey~='aimed' and delay>0 and delay<math.huge and not work.gcdOnly.aimed and (sniper==0 or work.gcdOnly.sniper)) then
    tile.secondaryKey,tile.secondaryDelay='aimed',delay
    k,s,source,delay='sniper',spells.sniper,'sniper',sniper
   end
  end
  work.paintShot(tile,s.id,delay,preview)
- tile.swipe(source,delay)
+ tile.swipe(source,delay,not preview and work.castKey==k)
  work.countdown(tile.timer,not work.gcdOnly[source] and delay<math.huge and delay or 0,1)
  tile.name:SetText(db.labels and not preview and (k=='hawk' and 'Hawk' or k=='arcane' and 'Arcane' or k=='sniper' and 'Sniper' or 'Aimed') or '')
  tile:Show()
@@ -1711,7 +1721,7 @@ function work.usedBurst(key,id)
 end
 work.sent={}
 F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
- -- Both cast events are registered for the player only. SENT includes a
+ -- Cast events are registered for the player only. SENT includes a
  -- target name before the cast GUID. Never count a request as a success.
  if event=='UNIT_SPELLCAST_SENT' then
   -- Requests can overlap across target swaps. Retire unconfirmed casts
@@ -1730,6 +1740,17 @@ F:SetScript('OnEvent',function(self,event,unit,cast,id,sentID)
    end
   end
   return
+ end
+ if event=='UNIT_SPELLCAST_START' then
+  local sent=public(cast) and work.sent[cast]
+  local spellID=public(id) and id~=0 and id or (sent and sent.id)
+  local key=spellID and (byID[spellID] or localized[read(C_Spell.GetSpellName,spellID)])
+  work.castKey=(key=='sniper' or key=='aimed') and key or nil
+  work.castGUID=public(cast) and cast or nil
+ elseif event=='PLAYER_ENTERING_WORLD' or event=='PLAYER_DEAD' then
+  work.castKey,work.castGUID=nil,nil
+ elseif event=='UNIT_SPELLCAST_STOP' or event=='UNIT_SPELLCAST_INTERRUPTED' or event=='UNIT_SPELLCAST_FAILED' or event=='UNIT_SPELLCAST_SUCCEEDED' then
+  if not work.castGUID or not public(cast) or work.castGUID==cast then work.castKey,work.castGUID=nil,nil end
  end
  if event=='UNIT_HEALTH' and work.dead==(read(UnitIsDeadOrGhost,'target')==true) then return end
  if event=='UNIT_AURA' then
@@ -1899,6 +1920,10 @@ if C_Spell.EnableSpellRangeCheck then F:RegisterEvent('SPELL_RANGE_CHECK_UPDATE'
 F:RegisterUnitEvent('UNIT_AURA','player','target')
 F:RegisterUnitEvent('UNIT_SPELLCAST_SUCCEEDED','player')
 F:RegisterUnitEvent('UNIT_SPELLCAST_SENT','player')
+F:RegisterUnitEvent('UNIT_SPELLCAST_DELAYED','player')
+for _,event in ipairs({'UNIT_SPELLCAST_START','UNIT_SPELLCAST_STOP','UNIT_SPELLCAST_INTERRUPTED','UNIT_SPELLCAST_FAILED'}) do
+ F:RegisterUnitEvent(event,'player')
+end
 F:RegisterUnitEvent('UNIT_FLAGS','target','player')
 F:RegisterUnitEvent('UNIT_FACTION','target','player')
 F:RegisterUnitEvent('UNIT_HEALTH','target')
@@ -2080,7 +2105,7 @@ local function createSettings()
  setting('Abilities',1,'arcane','Arcane Shot','Show the Arcane Shot tile.','mm')
  setting('Abilities',1,'hawk','Summon Hawk','Show the Summon Hawk tile.','bm')
  setting('Abilities',2,'aimed','Aimed Shot','Show the Aimed Shot tile.')
- setting('Abilities',3,'sniper','Sniper Shot cooldown','Show Sniper when it is ready and Aimed is on cooldown. Keep the Aimed timer below.','mm')
+ setting('Abilities',3,'sniper','Sniper Shot cooldown','Show Sniper during its cast or when ready while Aimed is on cooldown. Keep the Aimed timer below.','mm')
  setting('Abilities',3,'arcane','Arcane Shot with two Hawks','Replace Summon Hawk while two Hawks are active.','bm')
  setting('Auras',1,'trueshot','Trueshot Aura','Show a reminder at the top left when missing.')
  setting('Auras',2,'aspect','Aspect of the Hawk','Show a reminder at the top left when missing.')
